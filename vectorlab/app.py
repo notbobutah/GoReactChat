@@ -1,0 +1,262 @@
+"""vectorlab — the embedding and vector-store half of /vectorplayground.
+
+A sentence goes in; a vector comes out. The model is all-MiniLM-L6-v2, the
+sentence-transformers model that ChromaDB uses by default: text is split into
+WordPiece tokens, run through a six-layer transformer, mean-pooled and scaled to
+unit length, giving 384 numbers per sentence. Sentences that mean similar
+things land close together, which is what the search shows off.
+
+Storage is a ChromaDB EphemeralClient: an in-process, in-memory store. Nothing
+is written to disk, every sample is lost on restart, and that is the intent for
+a demo — the page can be reset to the seed sentences at any time.
+
+The service is not exposed on its own. It binds 127.0.0.1 inside the API pod and
+the Go server proxies /api/vectors/* to it, so the limits on what a visitor may
+send live in one place (server/internal/vectors) and are repeated here only as
+a backstop.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from contextlib import asynccontextmanager
+import uuid
+from typing import Any
+
+import chromadb
+from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+MODEL = "all-MiniLM-L6-v2"
+COLLECTION = "samples"
+
+# Backstops. The Go proxy enforces the same limits first.
+MAX_TEXT_CHARS = int(os.environ.get("VECTORLAB_MAX_TEXT_CHARS", "500"))
+MAX_SAMPLES = int(os.environ.get("VECTORLAB_MAX_SAMPLES", "200"))
+MAX_RESULTS = 20
+
+SEED = [
+    "The cat sat quietly on the warm windowsill.",
+    "A kitten chased a ball of yarn across the floor.",
+    "Dogs love to play fetch in the park.",
+    "The stock market fell sharply after the earnings report.",
+    "Investors moved their money into government bonds.",
+    "Go is a statically typed language designed at Google.",
+    "Python is popular for data science and machine learning.",
+    "Heavy rain is expected across the region tomorrow.",
+    "The chef seasoned the soup with fresh basil and garlic.",
+    "Our team shipped the new release on Friday afternoon.",
+]
+
+
+class TextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
+
+
+class SearchIn(BaseModel):
+    query: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
+    k: int = Field(default=5, ge=1, le=MAX_RESULTS)
+
+
+def _clean(text: str) -> str:
+    text = " ".join(text.split())
+    if not text:
+        raise HTTPException(status_code=400, detail="text is empty")
+    return text
+
+
+class Lab:
+    """The embedder and the collection, behind one lock.
+
+    The lock is coarse on purpose: a demo sees a handful of requests a minute,
+    and serializing them keeps the sample cap exact without reasoning about
+    Chroma's own concurrency.
+    """
+
+    def __init__(self, seed: list[str] | None = None) -> None:
+        self.embedder = ONNXMiniLM_L6_V2()
+        self.client = chromadb.EphemeralClient(
+            settings=chromadb.Settings(anonymized_telemetry=False, allow_reset=True)
+        )
+        self.lock = threading.Lock()
+        self.seed = SEED if seed is None else seed
+        self.reset()
+
+    # --- embedding -----------------------------------------------------------
+
+    def tokens(self, text: str) -> list[str]:
+        """The WordPiece tokens the model actually sees, [CLS] and [SEP] included."""
+        # The tokenizer is configured to pad to the model's window; the padding
+        # is masked out of the pooling, so it is not part of what the text says.
+        return [t for t in self.embedder.tokenizer.encode(text).tokens if t != "[PAD]"]
+
+    def embed(self, text: str) -> list[float]:
+        return [float(x) for x in self.embedder([text])[0]]
+
+    def describe(self, text: str) -> dict[str, Any]:
+        return {"text": text, "tokens": self.tokens(text), "vector": self.embed(text)}
+
+    # --- store ---------------------------------------------------------------
+
+    def reset(self) -> None:
+        with self.lock:
+            try:
+                self.client.delete_collection(COLLECTION)
+            except Exception:  # absent on first boot
+                pass
+            # Cosine space: distances are 1 - cosine similarity, which is what
+            # the page reports. The vectors are unit length, so this is also
+            # the ranking an inner product would give.
+            self.col = self.client.create_collection(
+                COLLECTION,
+                embedding_function=self.embedder,
+                configuration={"hnsw": {"space": "cosine"}},
+            )
+            if self.seed:
+                self.col.add(ids=[_id() for _ in self.seed], documents=self.seed)
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.lock:
+            got = self.col.get(include=["documents", "embeddings"])
+        out = [
+            {
+                "id": i,
+                "text": d,
+                "tokens": self.tokens(d),
+                "vector": [float(x) for x in e],
+            }
+            for i, d, e in zip(got["ids"], got["documents"], got["embeddings"])
+        ]
+        # Chroma returns insertion order today but does not promise it; the id
+        # carries a sortable prefix so the page order is stable regardless.
+        out.sort(key=lambda s: s["id"])
+        return out
+
+    def add(self, text: str) -> dict[str, Any]:
+        with self.lock:
+            if self.col.count() >= MAX_SAMPLES:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"the playground holds at most {MAX_SAMPLES} samples; reset it or delete some",
+                )
+            sid = _id()
+            vector = self.embed(text)
+            self.col.add(ids=[sid], documents=[text], embeddings=[vector])
+        return {"id": sid, "text": text, "tokens": self.tokens(text), "vector": vector}
+
+    def delete(self, sid: str) -> bool:
+        with self.lock:
+            if not self.col.get(ids=[sid])["ids"]:
+                return False
+            self.col.delete(ids=[sid])
+            return True
+
+    def search(self, query: str, k: int) -> dict[str, Any]:
+        qvec = self.embed(query)
+        with self.lock:
+            n = self.col.count()
+            if n == 0:
+                hits: list[dict[str, Any]] = []
+            else:
+                r = self.col.query(
+                    query_embeddings=[qvec],
+                    n_results=min(k, n),
+                    include=["documents", "distances"],
+                )
+                hits = [
+                    {"id": i, "text": d, "distance": float(dist), "similarity": 1.0 - float(dist)}
+                    for i, d, dist in zip(r["ids"][0], r["documents"][0], r["distances"][0])
+                ]
+            # The literal half of the search: which samples contain the query
+            # string itself. Chroma's $contains is case-sensitive, so this is
+            # the exact-substring match; the semantic list above is the one
+            # that finds "kitten" from "cat".
+            exact = self.col.get(where_document={"$contains": query}, include=[])["ids"]
+        return {
+            "query": query,
+            "tokens": self.tokens(query),
+            "vector": qvec,
+            "results": hits,
+            "exactIds": sorted(exact),
+        }
+
+
+_counter = 0
+_counter_lock = threading.Lock()
+
+
+def _id() -> str:
+    """Sortable by creation: a zero-padded sequence, then a random suffix."""
+    global _counter
+    with _counter_lock:
+        _counter += 1
+        n = _counter
+    return f"s{n:06d}-{uuid.uuid4().hex[:8]}"
+
+
+def create_app(lab: Lab | None = None) -> FastAPI:
+    state: dict[str, Lab] = {}
+
+    def get() -> Lab:
+        if "lab" not in state:
+            state["lab"] = lab or Lab()
+        return state["lab"]
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        # Load the model and seed the store before the first request, so the
+        # readiness probe only passes once a visitor would get an answer.
+        get()
+        yield
+
+    app = FastAPI(title="vectorlab", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "model": MODEL, "dimensions": 384}
+
+    @app.get("/info")
+    def info() -> dict[str, Any]:
+        return {
+            "model": MODEL,
+            "dimensions": 384,
+            "store": "chromadb EphemeralClient (in memory)",
+            "space": "cosine",
+            "maxTextChars": MAX_TEXT_CHARS,
+            "maxSamples": MAX_SAMPLES,
+            "samples": get().col.count(),
+        }
+
+    @app.post("/embed")
+    def embed(body: TextIn) -> dict[str, Any]:
+        """A vector without storing it — the 'what does this look like' button."""
+        return get().describe(_clean(body.text))
+
+    @app.get("/samples")
+    def samples() -> dict[str, Any]:
+        return {"samples": get().list()}
+
+    @app.post("/samples", status_code=201)
+    def add(body: TextIn) -> dict[str, Any]:
+        return get().add(_clean(body.text))
+
+    @app.delete("/samples/{sid}", status_code=204)
+    def delete(sid: str) -> None:
+        if not get().delete(sid):
+            raise HTTPException(status_code=404, detail="sample not found")
+
+    @app.post("/search")
+    def search(body: SearchIn) -> dict[str, Any]:
+        return get().search(_clean(body.query), body.k)
+
+    @app.post("/reset")
+    def reset() -> dict[str, Any]:
+        get().reset()
+        return {"samples": get().list()}
+
+    return app
+
+
+app = create_app()

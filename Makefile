@@ -47,6 +47,17 @@ vet:
 db-up:
 	docker compose up -d postgres
 
+## vectorlab-up: start the vector playground sidecar on 127.0.0.1:8000
+# Then run the server with VECTORLAB_URL=http://127.0.0.1:8000.
+vectorlab-up:
+	docker compose up -d --build vectorlab
+
+## vectorlab-test: run the sidecar's tests (real model, real in-memory Chroma)
+vectorlab-test:
+	docker build -q -t vectorlab-test vectorlab >/dev/null
+	docker run --rm -u 0 -v $(CURDIR)/vectorlab:/src:ro -w /src vectorlab-test \
+		sh -c 'pip install -q --root-user-action=ignore -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider tests'
+
 ## db-down: stop the local Postgres
 db-down:
 	docker compose down
@@ -203,7 +214,7 @@ deploy:
 	kubectl -n dev-next rollout status deployment/lumi-go-api --timeout=5m
 	kubectl -n dev-next rollout status deployment/lumi-go-web --timeout=5m
 
-.PHONY: help generate lint-proto build test vet db-up db-down migrate dev-server dev-offline dev-web web-build \
+.PHONY: help generate lint-proto build test vet db-up db-down vectorlab-up vectorlab-test migrate dev-server dev-offline dev-web web-build \
 	refs resume-md resume-pdf resume-public rag-check \
 	image image-web image-run image-web-run ghcr-login image-push image-push-multi \
 	deploy-dry-run deploy

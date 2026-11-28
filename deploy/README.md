@@ -14,10 +14,13 @@ infrastructure repository to drift away from this one.
              ┌────────────────────┴────────────────────┐
              │                                         │
    /lumi.chat.v1.ChatService                          /
+   /api/videos  /api/vectors                          │
    /health                                            │
              │                                         │
        lumi-go-api:8080                        lumi-go-web:3000
        (Go, ConnectRPC/h2c)                    (Next.js standalone)
+             │  └── vectorlab sidecar, 127.0.0.1:8000
+             │      (all-MiniLM-L6-v2 + in-memory ChromaDB)
              │
              └──── Neon Postgres (external, over TLS)
 ```
@@ -26,12 +29,18 @@ One host, split by path. The browser loads the page and then streams from the
 Connect endpoint on the **same origin** — no CORS preflight in front of every
 turn, one certificate, and a web image with no hostname baked into it.
 
-Two images, published to GHCR by `.github/workflows/publish-image.yml`:
+Three images, published to GHCR by `.github/workflows/publish-image.yml`:
 
 | Image | Built from | Contents |
 | --- | --- | --- |
 | `ghcr.io/notbobutah/goreactchat/lumid` | `server/Dockerfile`, context = repo root | static Go binary on distroless + the `data/` corpus + `README.md` |
 | `ghcr.io/notbobutah/goreactchat/web` | `web/Dockerfile`, context = `web/` | Next.js standalone bundle on node:alpine |
+| `ghcr.io/notbobutah/goreactchat/vectorlab` | `vectorlab/Dockerfile`, context = `vectorlab/` | FastAPI + ChromaDB on python:slim, with the ONNX model baked in (see `vectorlab/README.md`) |
+
+vectorlab is a second container in the `lumi-go-api` pod, not its own Service.
+It listens only on loopback, and lumid's `/api/vectors` proxy is the only way in.
+Its store is in memory: every restart of the api pod, including each deploy,
+resets the playground to the example sentences.
 
 The backend image carries the corpus on purpose. This service answers questions
 about documents; a container with no `data/` boots into the generic prompt and

@@ -34,6 +34,7 @@ import (
 	"github.com/expona-ai/lumi-go/server/internal/reference"
 	"github.com/expona-ai/lumi-go/server/internal/service"
 	"github.com/expona-ai/lumi-go/server/internal/store"
+	"github.com/expona-ai/lumi-go/server/internal/vectors"
 	"github.com/expona-ai/lumi-go/server/internal/video"
 )
 
@@ -303,6 +304,15 @@ func run(logger *slog.Logger) error {
 		Logger:    logger,
 	})
 
+	// --- vector playground ---------------------------------------------------
+	// Optional, like the videos: without VECTORLAB_URL the routes answer 503.
+	// The sidecar may still be loading its model when this boots; the proxy
+	// reports 503 until it answers, so there is no ordering to enforce.
+	vectorLab := vectors.New(vectors.Options{BaseURL: cfg.VectorlabURL, Logger: logger})
+	if vectorLab.Enabled() {
+		logger.Info("vector playground enabled", "vectorlab", cfg.VectorlabURL)
+	}
+
 	// --- http ----------------------------------------------------------------
 	mux := http.NewServeMux()
 	path, handler := chatv1connect.NewChatServiceHandler(
@@ -311,6 +321,7 @@ func run(logger *slog.Logger) error {
 	)
 	mux.Handle(path, handler)
 	videos.Register(mux)
+	vectorLab.Register(mux)
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
@@ -370,7 +381,7 @@ func withCORS(next http.Handler, origins []string) http.Handler {
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Vary", "Origin")
 			h.Set("Access-Control-Allow-Credentials", "true")
-			h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", strings.Join([]string{
 				"Content-Type", "Authorization",
 				"Connect-Protocol-Version", "Connect-Timeout-Ms", "Connect-Accept-Encoding", "Connect-Content-Encoding",

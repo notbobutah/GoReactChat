@@ -118,6 +118,55 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
+        # The vector playground's model and store (vectorlab/). A sidecar, not a
+        # Service: it binds 127.0.0.1, so the only way in is lumid's
+        # /api/vectors proxy, which is where the input limits are enforced.
+        # The collection is in memory and shared by every visitor; a restart
+        # resets it to the example sentences, which is the intended behaviour.
+        - name: vectorlab
+          image: ghcr.io/notbobutah/goreactchat/vectorlab:latest
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            # The model is baked into the image and Chroma runs in memory, so
+            # the only writes are scratch files under /tmp.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: VECTORLAB_HOST
+              value: "127.0.0.1"
+            - name: VECTORLAB_PORT
+              value: "8000"
+          volumeMounts:
+            - name: vectorlab-tmp
+              mountPath: /tmp
+          # Probes are exec'd rather than httpGet: the kubelet probes the pod IP,
+          # and this process deliberately does not listen there.
+          startupProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            # ~260Mi resident once the ONNX model is loaded.
+            requests:
+              cpu: "50m"
+              memory: "320Mi"
+            limits:
+              cpu: "1"
+              memory: "768Mi"
+      volumes:
+        - name: vectorlab-tmp
+          emptyDir:
+            sizeLimit: 64Mi
       imagePullSecrets:
         - name: gh-registry-credentials
       restartPolicy: Always

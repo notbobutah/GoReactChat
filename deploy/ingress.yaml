@@ -66,6 +66,17 @@ spec:
                 name: lumi-go-api
                 port:
                   number: 8080
+          # The vector playground. Requests are small JSON (one sentence,
+          # capped at 500 characters in the proxy); responses carry vectors and
+          # are at most a couple of megabytes, which the 1m limit does not
+          # cover — it applies to request bodies only.
+          - path: /api/vectors
+            pathType: Prefix
+            backend:
+              service:
+                name: lumi-go-api
+                port:
+                  number: 8080
           - path: /health
             pathType: Exact
             backend:

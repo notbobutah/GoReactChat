@@ -106,6 +106,11 @@ type Config struct {
 	VideoS3SecretKey string
 	// VideoCacheTTL is how long one bucket listing is served from memory.
 	VideoCacheTTL time.Duration
+
+	// --- vector playground ---
+	// VectorlabURL is the vectorlab sidecar (embeddings + in-memory ChromaDB).
+	// Empty makes /api/vectors/* return 503 and changes nothing else.
+	VectorlabURL string
 }
 
 // Load reads the environment. It does not read .env files — use `make dev`,
@@ -175,6 +180,8 @@ func Load() (*Config, error) {
 		VideoS3AccessKey: env("VIDEO_S3_ACCESS_KEY", ""),
 		VideoS3SecretKey: env("VIDEO_S3_SECRET_KEY", ""),
 		VideoCacheTTL:    envDuration("VIDEO_CACHE_TTL", 5*time.Minute),
+
+		VectorlabURL: env("VECTORLAB_URL", ""),
 	}
 
 	switch c.AuthMode {

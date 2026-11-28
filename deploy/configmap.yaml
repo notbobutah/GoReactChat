@@ -97,3 +97,8 @@ data:
   VIDEO_S3_BUCKET: "expona-images"
   VIDEO_S3_PREFIX: "videos/"
   VIDEO_CACHE_TTL: "5m"
+
+  # --- vector playground (/api/vectors) ---------------------------------------
+  # The vectorlab sidecar in the same pod (deploy/api.yaml). No model key and
+  # no external call: embeddings are computed locally by all-MiniLM-L6-v2.
+  VECTORLAB_URL: "http://127.0.0.1:8000"

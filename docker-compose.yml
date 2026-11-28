@@ -16,5 +16,16 @@ services:
       timeout: 3s
       retries: 10
 
+  # The vector playground's model and in-memory store. Run the server with
+  # VECTORLAB_URL=http://127.0.0.1:8000 to enable /api/vectors.
+  vectorlab:
+    build: ./vectorlab
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      VECTORLAB_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:8000:8000"
+
 volumes:
   lumi-pgdata:

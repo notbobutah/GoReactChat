@@ -1,0 +1,5 @@
+# Pinned: the model download URL and the collection configuration shape both
+# moved between chromadb minor versions.
+chromadb==1.5.9
+fastapi==0.165.0
+uvicorn==0.55.0

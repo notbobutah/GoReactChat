@@ -2,6 +2,8 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 
+import { AlgorithmCatalog } from "@/components/vectors/algorithm-catalog";
+import { AlgorithmExplorer } from "@/components/vectors/algorithm-explorer";
 import { Tokens, VectorView } from "@/components/vectors/vector-view";
 import {
   addSample,
@@ -244,6 +246,9 @@ export function VectorPlayground({ initial = { status: "loading" } }: { initial?
         ) : null}
         {found ? <SearchResults result={found} /> : null}
       </section>
+
+      <AlgorithmCatalog />
+      <AlgorithmExplorer samples={list} />
     </div>
   );
 }

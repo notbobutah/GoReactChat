@@ -39,9 +39,15 @@ MAX_RESULTS = 20
 
 SEED = [
     "The cat sat quietly on the warm windowsill.",
+    # Two deliberate paraphrases, so the page has something to show. This one
+    # is a near-duplicate of the line above (cosine ~0.89)...
+    "A cat was sitting quietly on a sunny windowsill.",
     "A kitten chased a ball of yarn across the floor.",
     "Dogs love to play fetch in the park.",
     "The stock market fell sharply after the earnings report.",
+    # ...and this one says the same as the line above in different words
+    # (~0.70), sharing only "earnings": keyword search barely connects them.
+    "Shares dropped steeply following the quarterly earnings.",
     "Investors moved their money into government bonds.",
     "Go is a statically typed language designed at Google.",
     "Python is popular for data science and machine learning.",

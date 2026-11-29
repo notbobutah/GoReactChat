@@ -1,4 +1,5 @@
-// Package vectors serves /api/vectors/*, the backend of /vectorplayground.
+// Package vectors serves /api/vectors/*, the backend of /vectorplayground and
+// /attentionplayground.
 //
 // The embedding model and the vector store live in vectorlab, a Python sidecar
 // (all-MiniLM-L6-v2 through ChromaDB's in-memory client) that listens on
@@ -25,6 +26,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -32,6 +34,10 @@ import (
 const (
 	MaxTextChars = 500
 	MaxResults   = 20
+	// The attention view draws a grid per token, so its sentences are short.
+	MaxAttentionChars = 160
+	MaxContextTexts   = 4
+	MaxWordChars      = 40
 	// A JSON body of one 500-character string with room for escaping.
 	maxBodyBytes = 8 << 10
 )
@@ -78,10 +84,17 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/vectors/embed", s.withText("/embed"))
 	mux.HandleFunc("POST /api/vectors/search", s.handleSearch)
 	mux.HandleFunc("POST /api/vectors/reset", s.passthrough(http.MethodPost, "/reset"))
+	mux.HandleFunc("POST /api/vectors/attention", s.handleAttention)
+	mux.HandleFunc("POST /api/vectors/contextual", s.handleContextual)
 }
 
 type textBody struct {
 	Text string `json:"text"`
+}
+
+type contextBody struct {
+	Texts []string `json:"texts"`
+	Word  string   `json:"word"`
 }
 
 type searchBody struct {
@@ -132,6 +145,49 @@ func (s *Service) handleSearch(w http.ResponseWriter, r *http.Request) {
 	s.forward(w, r.Context(), http.MethodPost, "/search", searchBody{Query: query, K: in.K})
 }
 
+func (s *Service) handleAttention(w http.ResponseWriter, r *http.Request) {
+	var in textBody
+	if !decode(w, r, &in) {
+		return
+	}
+	text, msg := checkTextMax(in.Text, MaxAttentionChars)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	s.forward(w, r.Context(), http.MethodPost, "/attention", textBody{Text: text})
+}
+
+func (s *Service) handleContextual(w http.ResponseWriter, r *http.Request) {
+	var in contextBody
+	if !decode(w, r, &in) {
+		return
+	}
+	if len(in.Texts) < 2 || len(in.Texts) > MaxContextTexts {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("give between 2 and %d sentences", MaxContextTexts))
+		return
+	}
+	texts := make([]string, len(in.Texts))
+	for i, raw := range in.Texts {
+		text, msg := checkTextMax(raw, MaxAttentionChars)
+		if msg != "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("sentence %d: %s", i+1, msg))
+			return
+		}
+		texts[i] = text
+	}
+	word := strings.TrimSpace(in.Word)
+	switch {
+	case word == "" || strings.ContainsFunc(word, unicode.IsSpace):
+		writeError(w, http.StatusBadRequest, "word must be a single word")
+		return
+	case !utf8.ValidString(word) || utf8.RuneCountInString(word) > MaxWordChars:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("word must be at most %d characters", MaxWordChars))
+		return
+	}
+	s.forward(w, r.Context(), http.MethodPost, "/contextual", contextBody{Texts: texts, Word: word})
+}
+
 // Sample ids are minted by vectorlab (see _id in app.py). Anything else is
 // refused here rather than spliced into the upstream path.
 var validID = regexp.MustCompile(`^s[0-9]{6}-[0-9a-f]{8}$`).MatchString
@@ -147,15 +203,17 @@ func (s *Service) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 // checkText normalizes whitespace and applies the length limit, returning a
 // message for the visitor when the text is unusable.
-func checkText(raw string) (string, string) {
+func checkText(raw string) (string, string) { return checkTextMax(raw, MaxTextChars) }
+
+func checkTextMax(raw string, max int) (string, string) {
 	text := strings.Join(strings.Fields(raw), " ")
 	switch {
 	case text == "":
 		return "", "text is empty"
 	case !utf8.ValidString(text):
 		return "", "text is not valid UTF-8"
-	case utf8.RuneCountInString(text) > MaxTextChars:
-		return "", fmt.Sprintf("text is longer than %d characters", MaxTextChars)
+	case utf8.RuneCountInString(text) > max:
+		return "", fmt.Sprintf("text is longer than %d characters", max)
 	}
 	return text, ""
 }

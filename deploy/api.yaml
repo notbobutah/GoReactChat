@@ -156,13 +156,15 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
           resources:
-            # ~260Mi resident once the ONNX model is loaded.
+            # ~540Mi resident: the ONNX model twice, once inside Chroma for
+            # embeddings and once with its attention weights exposed
+            # (vectorlab/attention.py).
             requests:
               cpu: "50m"
-              memory: "320Mi"
+              memory: "576Mi"
             limits:
               cpu: "1"
-              memory: "768Mi"
+              memory: "1Gi"
       volumes:
         - name: vectorlab-tmp
           emptyDir:

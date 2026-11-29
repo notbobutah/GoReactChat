@@ -1,7 +1,8 @@
 # vectorlab
 
-The backend of `/vectorplayground`. It turns a sentence into a vector, keeps the
-vectors in an in-memory ChromaDB collection, and searches them.
+The backend of `/vectorplayground` and `/attentionplayground`. It turns a
+sentence into a vector, keeps the vectors in an in-memory ChromaDB collection,
+searches them, and shows the model's attention weights.
 
 - **Model:** `all-MiniLM-L6-v2`, the sentence-transformers model that ChromaDB
   uses by default. It runs locally through ONNX Runtime and has no API key and
@@ -14,6 +15,10 @@ vectors in an in-memory ChromaDB collection, and searches them.
 - **Search:** results are ranked by cosine similarity. Each result is also
   flagged when the sample contains the exact query text (Chroma's
   `$contains`, which is case-sensitive).
+- **Attention:** `attention.py` loads the same `model.onnx` a second time and
+  promotes each layer's Softmax output (the real attention weights, 6 layers ×
+  12 heads) and each layer's hidden state to graph outputs. Nothing is
+  approximated. Running the model twice costs about 170 MB more memory.
 
 It binds `127.0.0.1` and is reached only through the Go server's
 `/api/vectors/*` proxy (`server/internal/vectors`), which enforces the input
@@ -29,6 +34,8 @@ limits. In the cluster it runs as a sidecar in the `lumi-go-api` pod
 | `POST /embed` `{text}` | `POST /embed` | Embed without storing |
 | `POST /search` `{query, k}` | `POST /search` | Top-k by cosine, plus literal matches |
 | `POST /reset` | `POST /reset` | Back to the example sentences |
+| `POST /attention` `{text}` | `POST /attention` | Every head's weights in thousandths, up to 32 tokens (160 characters) |
+| `POST /contextual` `{texts, word}` | `POST /contextual` | One word in 2–4 sentences: cosine between its vectors at each layer |
 
 ## Local
 
@@ -37,6 +44,7 @@ make vectorlab-up                       # sidecar on 127.0.0.1:8000
 cd server && STORE=memory MODEL_CLIENT=echo RAG=off \
   VECTORLAB_URL=http://127.0.0.1:8000 go run ./cmd/lumid
 make dev-web                            # http://localhost:3000/vectorplayground
+                                        # and /attentionplayground
 make vectorlab-test
 ```
 

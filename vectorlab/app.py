@@ -25,6 +25,7 @@ import uuid
 from typing import Any
 
 import chromadb
+from attention import MAX_CONTEXT_TEXTS, AttentionModel
 from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -61,6 +62,20 @@ class TextIn(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
 
 
+# Attention is drawn per token, so its sentences are kept short; the Go proxy
+# enforces the same limit first.
+MAX_ATTENTION_CHARS = 160
+
+
+class AttentionIn(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_ATTENTION_CHARS)
+
+
+class ContextIn(BaseModel):
+    texts: list[str] = Field(min_length=2, max_length=MAX_CONTEXT_TEXTS)
+    word: str = Field(min_length=1, max_length=40)
+
+
 class SearchIn(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
     k: int = Field(default=5, ge=1, le=MAX_RESULTS)
@@ -83,6 +98,12 @@ class Lab:
 
     def __init__(self, seed: list[str] | None = None) -> None:
         self.embedder = ONNXMiniLM_L6_V2()
+        # The first call downloads the model if it is not baked in (tests,
+        # local runs); the attention view reads the same files.
+        self.embedder(["warm"])
+        self.attention = AttentionModel(
+            os.path.join(self.embedder.DOWNLOAD_PATH, self.embedder.EXTRACTED_FOLDER_NAME)
+        )
         self.client = chromadb.EphemeralClient(
             settings=chromadb.Settings(anonymized_telemetry=False, allow_reset=True)
         )
@@ -256,6 +277,25 @@ def create_app(lab: Lab | None = None) -> FastAPI:
     @app.post("/search")
     def search(body: SearchIn) -> dict[str, Any]:
         return get().search(_clean(body.query), body.k)
+
+    @app.post("/attention")
+    def attention(body: AttentionIn) -> dict[str, Any]:
+        """Every head's attention weights for one sentence."""
+        return get().attention.attention(_clean(body.text))
+
+    @app.post("/contextual")
+    def contextual(body: ContextIn) -> dict[str, Any]:
+        """One word in several sentences: how far apart attention moves it."""
+        texts = [_clean(t) for t in body.texts]
+        if any(len(t) > MAX_ATTENTION_CHARS for t in texts):
+            raise HTTPException(status_code=400, detail=f"each sentence must be at most {MAX_ATTENTION_CHARS} characters")
+        word = body.word.strip()
+        if not word or len(word.split()) != 1:
+            raise HTTPException(status_code=400, detail="word must be a single word")
+        try:
+            return get().attention.contextual(texts, word)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
 
     @app.post("/reset")
     def reset() -> dict[str, Any]:

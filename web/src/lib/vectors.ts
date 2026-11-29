@@ -40,7 +40,8 @@ const baseUrl = process.env.NEXT_PUBLIC_LUMI_URL ?? "";
 
 const UNAVAILABLE = "The vector playground is unavailable right now.";
 
-async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Result<T>> {
+/** One /api/vectors call; exported for the attention client, which shares the sidecar. */
+export async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Result<T>> {
   try {
     const res = await fetch(`${baseUrl}/api/vectors${path}`, {
       method,

@@ -79,3 +79,71 @@ def test_limits(client):
     assert client.post("/embed", json={"text": "   "}).status_code == 400
     assert client.post("/embed", json={"text": "x" * 501}).status_code == 422
     assert client.post("/search", json={"query": "a", "k": 99}).status_code == 422
+
+
+# --- attention -----------------------------------------------------------------
+
+
+def test_attention_returns_every_head_with_rows_that_sum_to_one(client):
+    r = client.post("/attention", json={"text": "The animal was too tired."})
+    assert r.status_code == 200
+    body = r.json()
+    n = len(body["tokens"])
+    assert body["tokens"][0] == "[CLS]" and body["tokens"][-1] == "[SEP]"
+    assert (body["layers"], body["heads"], body["truncated"]) == (6, 12, False)
+    w = body["weights"]
+    assert len(w) == 6 and all(len(layer) == 12 for layer in w)
+    for layer in w:
+        for head in layer:
+            assert len(head) == n and all(len(row) == n for row in head)
+            assert all(abs(sum(row) - 1000) <= n for row in head)  # thousandths, rounded per cell
+
+
+def test_a_previous_token_head_exists(client):
+    # Layer 1 head 3 of MiniLM attends almost entirely to the token before.
+    # If this fails, the page's "try this head" hints are stale too.
+    body = client.post("/attention", json={"text": "Dogs love to play fetch in the park."}).json()
+    head = body["weights"][0][2]
+    n = len(body["tokens"])
+    assert sum(head[i][i - 1] for i in range(2, n - 1)) / (n - 3) > 900
+
+
+def test_long_attention_input_is_cropped_to_32_tokens(client):
+    body = client.post("/attention", json={"text": " ".join(["a"] * 50)}).json()
+    assert body["truncated"] is True
+    assert len(body["tokens"]) == 32 and body["tokens"][-1] == "[SEP]"
+    assert len(body["weights"][0][0]) == 32
+
+
+def test_attention_text_limit(client):
+    assert client.post("/attention", json={"text": "x" * 161}).status_code == 422
+
+
+def test_contextual_same_word_starts_identical_then_diverges(client):
+    r = client.post(
+        "/contextual",
+        json={
+            "texts": [
+                "We sat on the river bank and watched the water.",
+                "I need to go to the bank to deposit a check.",
+            ],
+            "word": "Bank",
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["word"] == "bank"
+    assert [s["tokens"][s["index"]] for s in body["sentences"]] == ["bank", "bank"]
+    stages = body["stages"]
+    assert [s["label"] for s in stages] == ["word embedding"] + [f"layer {i}" for i in range(1, 7)]
+    assert math.isclose(stages[0]["similarity"][0][1], 1.0, abs_tol=1e-3)
+    assert stages[-1]["similarity"][0][1] < 0.9
+
+
+def test_contextual_rejects_missing_and_multi_piece_words(client):
+    missing = client.post("/contextual", json={"texts": ["A cat.", "A dog."], "word": "cat"})
+    assert missing.status_code == 400 and "does not contain" in missing.json()["detail"]
+    split = client.post("/contextual", json={"texts": ["Tokenization rocks.", "Tokenization."], "word": "tokenization"})
+    assert split.status_code == 400 and "pieces" in split.json()["detail"]
+    one = client.post("/contextual", json={"texts": ["A cat."], "word": "cat"})
+    assert one.status_code == 422

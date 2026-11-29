@@ -36,6 +36,10 @@ func (f *fakeLab) server(t *testing.T) *httptest.Server {
 			_, _ = w.Write([]byte(`{"detail":"sample not found"}`))
 		case "POST /reset":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "POST /attention":
+			_, _ = w.Write([]byte(`{"tokens":[]}`))
+		case "POST /contextual":
+			_, _ = w.Write([]byte(`{"stages":[]}`))
 		default:
 			w.WriteHeader(http.StatusTeapot)
 		}
@@ -91,6 +95,18 @@ func TestForwardsAllowedRoutes(t *testing.T) {
 	if rec := do(h, "DELETE", "/api/vectors/samples/s000001-abcdef01", ""); rec.Code != 204 {
 		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
 	}
+	if rec := do(h, "POST", "/api/vectors/attention", `{"text":" The  cat sat. "}`); rec.Code != 200 {
+		t.Fatalf("attention: %d %s", rec.Code, rec.Body)
+	}
+	if f.body != `{"text":"The cat sat."}` {
+		t.Errorf("attention forwarded %s", f.body)
+	}
+	if rec := do(h, "POST", "/api/vectors/contextual", `{"texts":["A river  bank.","The bank lent."],"word":" bank "}`); rec.Code != 200 {
+		t.Fatalf("contextual: %d %s", rec.Code, rec.Body)
+	}
+	if f.body != `{"texts":["A river bank.","The bank lent."],"word":"bank"}` {
+		t.Errorf("contextual forwarded %s", f.body)
+	}
 	if rec := do(h, "GET", "/api/vectors/samples", ""); rec.Header().Get("Cache-Control") != "no-store" {
 		t.Error("responses must not be cached: the store changes under them")
 	}
@@ -108,6 +124,12 @@ func TestRejectsBeforeForwarding(t *testing.T) {
 		{"huge body", "POST", "/api/vectors/samples", `{"text":"` + strings.Repeat("a", 20000) + `"}`, 413},
 		{"bad k", "POST", "/api/vectors/search", `{"query":"a","k":500}`, 400},
 		{"bad id", "DELETE", "/api/vectors/samples/..%2Freset", "", 400},
+		{"attention too long", "POST", "/api/vectors/attention", `{"text":"` + strings.Repeat("a", MaxAttentionChars+1) + `"}`, 400},
+		{"one sentence", "POST", "/api/vectors/contextual", `{"texts":["a bank"],"word":"bank"}`, 400},
+		{"five sentences", "POST", "/api/vectors/contextual", `{"texts":["a","b","c","d","e"],"word":"a"}`, 400},
+		{"empty sentence", "POST", "/api/vectors/contextual", `{"texts":["a bank"," "],"word":"bank"}`, 400},
+		{"two words", "POST", "/api/vectors/contextual", `{"texts":["a b","a b"],"word":"a b"}`, 400},
+		{"long word", "POST", "/api/vectors/contextual", `{"texts":["a","b"],"word":"` + strings.Repeat("w", MaxWordChars+1) + `"}`, 400},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

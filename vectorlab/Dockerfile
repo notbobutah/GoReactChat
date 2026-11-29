@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -c "from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2 as M; M()(['warm'])" \
  && chmod -R a+rX /app/.cache
 
-COPY app.py ./
+COPY app.py attention.py ./
 
 # Matches the api container's uid so the pod has one non-root identity.
 USER 65532:65532

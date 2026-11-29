@@ -2,10 +2,21 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import { NewsPanel } from "@/components/news-panel";
-import { authHeaders, chatClient, conversationId, resetConversation } from "@/lib/chat-client";
+import {
+  authHeaders,
+  chatClient,
+  conversationId,
+  resetConversation,
+} from "@/lib/chat-client";
 
 type Block = { kind: string; id: string; rendered: string };
 
@@ -49,7 +60,11 @@ export function Chat() {
             id: m.id,
             role: m.role === "assistant" ? "assistant" : "user",
             content: m.content,
-            blocks: m.blocks.map((b) => ({ kind: b.kind, id: b.id, rendered: b.rendered })),
+            blocks: m.blocks.map((b) => ({
+              kind: b.kind,
+              id: b.id,
+              rendered: b.rendered,
+            })),
           })),
         );
 
@@ -120,105 +135,118 @@ export function Chat() {
     setBusy(false);
   }, []);
 
-  const send = useCallback(async (raw: string) => {
-    const text = raw.trim();
-    if (!text || busy) return;
+  const send = useCallback(
+    async (raw: string) => {
+      const text = raw.trim();
+      if (!text || busy) return;
 
-    setDraft("");
-    setError(null);
-    setBusy(true);
-    // Asking a question is a request to see its answer, so re-attach to the
-    // bottom even if the reader had scrolled away.
-    setFollowing(true);
-    setMessages((prev) => [
-      ...prev,
-      { id: crypto.randomUUID(), role: "user", content: text, blocks: [] },
-    ]);
+      setDraft("");
+      setError(null);
+      setBusy(true);
+      // Asking a question is a request to see its answer, so re-attach to the
+      // bottom even if the reader had scrolled away.
+      setFollowing(true);
+      setMessages((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), role: "user", content: text, blocks: [] },
+      ]);
 
-    // Buffers live outside React state as well, so the terminal `done` event
-    // commits exactly what streamed rather than a stale closure value.
-    let buffer = "";
-    let blocks: Block[] = [];
-    setStreaming("");
-    setLiveBlocks([]);
+      // Buffers live outside React state as well, so the terminal `done` event
+      // commits exactly what streamed rather than a stale closure value.
+      let buffer = "";
+      let blocks: Block[] = [];
+      setStreaming("");
+      setLiveBlocks([]);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    try {
-      const stream = chatClient.sendMessage(
-        { conversationId: convIdRef.current, text },
-        { headers: authHeaders(), signal: controller.signal },
-      );
+      try {
+        const stream = chatClient.sendMessage(
+          { conversationId: convIdRef.current, text },
+          { headers: authHeaders(), signal: controller.signal },
+        );
 
-      for await (const event of stream) {
-        switch (event.event.case) {
-          case "token": {
-            buffer += event.event.value.content;
-            setStreaming(buffer);
-            break;
-          }
-          case "discardBuffer": {
-            // Recall guard rail: the model streamed a "let me check…" preamble
-            // before a lookup tool. Drop it so the user sees only the answer.
-            buffer = "";
-            setStreaming("");
-            break;
-          }
-          case "block": {
-            const b = event.event.value;
-            blocks = [...blocks, { kind: b.kind, id: b.id, rendered: b.rendered }];
-            setLiveBlocks(blocks);
-            break;
-          }
-          case "conversationTitled": {
-            // Persisted server-side; the header stays the identity banner.
-            break;
-          }
-          case "error": {
-            setError(`${event.event.value.code}: ${event.event.value.message}`);
-            break;
-          }
-          case "done": {
-            if (buffer.length > 0 || blocks.length > 0) {
-              const committed = buffer;
-              const committedBlocks = blocks;
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: crypto.randomUUID(),
-                  role: "assistant",
-                  content: committed,
-                  blocks: committedBlocks,
-                },
-              ]);
+        for await (const event of stream) {
+          switch (event.event.case) {
+            case "token": {
+              buffer += event.event.value.content;
+              setStreaming(buffer);
+              break;
             }
-            buffer = "";
-            blocks = [];
-            setStreaming("");
-            setLiveBlocks([]);
-            break;
+            case "discardBuffer": {
+              // Recall guard rail: the model streamed a "let me check…" preamble
+              // before a lookup tool. Drop it so the user sees only the answer.
+              buffer = "";
+              setStreaming("");
+              break;
+            }
+            case "block": {
+              const b = event.event.value;
+              blocks = [
+                ...blocks,
+                { kind: b.kind, id: b.id, rendered: b.rendered },
+              ];
+              setLiveBlocks(blocks);
+              break;
+            }
+            case "conversationTitled": {
+              // Persisted server-side; the header stays the identity banner.
+              break;
+            }
+            case "error": {
+              setError(
+                `${event.event.value.code}: ${event.event.value.message}`,
+              );
+              break;
+            }
+            case "done": {
+              if (buffer.length > 0 || blocks.length > 0) {
+                const committed = buffer;
+                const committedBlocks = blocks;
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    role: "assistant",
+                    content: committed,
+                    blocks: committedBlocks,
+                  },
+                ]);
+              }
+              buffer = "";
+              blocks = [];
+              setStreaming("");
+              setLiveBlocks([]);
+              break;
+            }
           }
         }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+        // Keep whatever streamed before the failure — the user read it already.
+        if (buffer.length > 0) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: crypto.randomUUID(),
+              role: "assistant",
+              content: buffer,
+              blocks,
+            },
+          ]);
+          setStreaming("");
+          setLiveBlocks([]);
+        }
+      } finally {
+        abortRef.current = null;
+        setBusy(false);
       }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-      // Keep whatever streamed before the failure — the user read it already.
-      if (buffer.length > 0) {
-        setMessages((prev) => [
-          ...prev,
-          { id: crypto.randomUUID(), role: "assistant", content: buffer, blocks },
-        ]);
-        setStreaming("");
-        setLiveBlocks([]);
-      }
-    } finally {
-      abortRef.current = null;
-      setBusy(false);
-    }
-  }, [busy]);
+    },
+    [busy],
+  );
 
   return (
     // Column on narrow screens, row from lg. The rail used to be `hidden` below
@@ -229,87 +257,66 @@ export function Chat() {
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col">
-      <header className="flex items-baseline justify-between border-b border-black/10 px-6 py-4 dark:border-white/15">
-        <h1 className="text-sm font-medium">{title}</h1>
-        <span className="font-mono text-xs text-black/40 dark:text-white/40">
-          Go · gRPC · local RAG
-        </span>
-      </header>
+        <header className="flex items-baseline justify-between border-b border-black/10 px-6 py-4 dark:border-white/15">
+          <h1 className="text-sm font-medium">{title}</h1>
+          <span className="font-mono text-xs text-black/40 dark:text-white/40">
+            Go · gRPC · local RAG
+          </span>
+        </header>
 
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="relative flex-1 space-y-4 overflow-y-auto px-6 py-6"
-      >
-        {messages.length === 0 && !streaming && (
-          <div className="pt-16">
-            <p className="text-center text-sm text-black/40 dark:text-white/40">
-              Ask about Robert&rsquo;s experience against this role — his background,
-              what he has built, or how this application works.
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="relative flex-1 space-y-4 overflow-y-auto px-6 py-6"
+        >
+          {messages.length === 0 && !streaming && (
+            <div className="pt-16">
+              <p className="text-center text-sm text-black/40 dark:text-white/40">
+                Ask about Robert&rsquo;s experience against this role — his
+                background, what he has built, or how this application works.
+              </p>
+              <Suggestions
+                onPick={(q) => void send(q)}
+                disabled={busy}
+                className="mt-6"
+              />
+            </div>
+          )}
+
+          {messages.map((m) => (
+            <Bubble
+              key={m.id}
+              role={m.role}
+              content={m.content}
+              blocks={m.blocks}
+            />
+          ))}
+
+          {(streaming || liveBlocks.length > 0) && (
+            <Bubble
+              role="assistant"
+              content={streaming}
+              blocks={liveBlocks}
+              pending
+            />
+          )}
+
+          {error && (
+            <p className="rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+              {error}
             </p>
-            <Suggestions onPick={(q) => void send(q)} disabled={busy} className="mt-6" />
-          </div>
-        )}
+          )}
+        </div>
 
-        {messages.map((m) => (
-          <Bubble key={m.id} role={m.role} content={m.content} blocks={m.blocks} />
-        ))}
-
-        {(streaming || liveBlocks.length > 0) && (
-          <Bubble role="assistant" content={streaming} blocks={liveBlocks} pending />
-        )}
-
-        {error && (
-          <p className="rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
-            {error}
-          </p>
-        )}
-
-      </div>
-
-      {/* Only while detached: a reader who has scrolled up needs to know output
+        {/* Only while detached: a reader who has scrolled up needs to know output
           is still arriving, and needs one click back. Without it, leaving the
           bottom is a one-way trip until the turn ends. */}
-      {!following && (messages.length > 0 || streaming) && (
-        <div className="pointer-events-none flex justify-center px-6">
-          <button
-            type="button"
-            onClick={jumpToLatest}
-            className="pointer-events-auto -mt-2 inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white/90 px-3 py-1 text-[11px] text-black/70 shadow-sm backdrop-blur transition hover:border-black/40 hover:text-black dark:border-white/20 dark:bg-black/70 dark:text-white/70 dark:hover:border-white/50 dark:hover:text-white"
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="size-3 shrink-0"
-            >
-              <path d="M7 2.5v9m0 0L3.5 8M7 11.5 10.5 8" />
-            </svg>
-            {busy ? "Still writing — jump to latest" : "Jump to latest"}
-          </button>
-        </div>
-      )}
-
-      {messages.length > 0 && (
-        <Suggestions
-          onPick={(q) => void send(q)}
-          disabled={busy}
-          className="items-center border-t border-black/10 px-6 pt-3 dark:border-white/15"
-          compact
-          leading={
-            /* Not a prompt, so it is set apart from the prompt chips rather
-               than mixed in among them — clicking it does something to the
-               page, not to the conversation. First in the row, so it stays in
-               view on a phone where the row scrolls. */
+        {!following && (messages.length > 0 || streaming) && (
+          <div className="pointer-events-none flex justify-center px-6">
             <button
               type="button"
-              onClick={startNew}
-              title="Clear this conversation and start a new one"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-dashed border-black/20 px-3 py-1 text-[11px] whitespace-nowrap text-black/55 transition hover:border-black/45 hover:text-black dark:border-white/25 dark:text-white/55 dark:hover:border-white/50 dark:hover:text-white"
+              onClick={jumpToLatest}
+              className="pointer-events-auto -mt-2 inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white/90 px-3 py-1 text-[11px] text-black/70 shadow-sm backdrop-blur transition hover:border-black/40 hover:text-black dark:border-white/20 dark:bg-black/70 dark:text-white/70 dark:hover:border-white/50 dark:hover:text-white"
             >
               <svg
                 aria-hidden="true"
@@ -321,49 +328,85 @@ export function Chat() {
                 strokeLinejoin="round"
                 className="size-3 shrink-0"
               >
-                <path d="M12 7a5 5 0 1 1-1.6-3.7" />
-                <path d="M12 1.5V4H9.5" />
+                <path d="M7 2.5v9m0 0L3.5 8M7 11.5 10.5 8" />
               </svg>
-              New conversation
+              {busy ? "Still writing — jump to latest" : "Jump to latest"}
             </button>
-          }
-        />
-      )}
-
-      <form
-        className={`flex gap-2 px-6 py-4 ${
-          messages.length > 0 ? "" : "border-t border-black/10 dark:border-white/15"
-        }`}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void send(draft);
-        }}
-      >
-        <input
-          className="flex-1 rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm outline-none focus:border-black/40 dark:border-white/20 dark:focus:border-white/50"
-          placeholder="Ask about his Go experience, AI agent work, or this codebase…"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          disabled={busy}
-        />
-        {busy ? (
-          <button
-            type="button"
-            className="rounded-lg border border-black/15 px-4 py-2 text-sm dark:border-white/20"
-            onClick={() => abortRef.current?.abort()}
-          >
-            Stop
-          </button>
-        ) : (
-          <button
-            type="submit"
-            className="rounded-lg bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black"
-            disabled={!draft.trim()}
-          >
-            Send
-          </button>
+          </div>
         )}
-      </form>
+
+        {messages.length > 0 && (
+          <Suggestions
+            onPick={(q) => void send(q)}
+            disabled={busy}
+            className="items-center border-t border-black/10 px-6 pt-3 dark:border-white/15"
+            compact
+            leading={
+              /* Not a prompt, so it is set apart from the prompt chips rather
+               than mixed in among them — clicking it does something to the
+               page, not to the conversation. First in the row, so it stays in
+               view on a phone where the row scrolls. */
+              <button
+                type="button"
+                onClick={startNew}
+                title="Clear this conversation and start a new one"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-dashed border-black/20 px-3 py-1 text-[11px] whitespace-nowrap text-black/55 transition hover:border-black/45 hover:text-black dark:border-white/25 dark:text-white/55 dark:hover:border-white/50 dark:hover:text-white"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-3 shrink-0"
+                >
+                  <path d="M12 7a5 5 0 1 1-1.6-3.7" />
+                  <path d="M12 1.5V4H9.5" />
+                </svg>
+                New conversation
+              </button>
+            }
+          />
+        )}
+
+        <form
+          className={`flex gap-2 px-6 py-4 ${
+            messages.length > 0
+              ? ""
+              : "border-t border-black/10 dark:border-white/15"
+          }`}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void send(draft);
+          }}
+        >
+          <input
+            className="flex-1 rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm outline-none focus:border-black/40 dark:border-white/20 dark:focus:border-white/50"
+            placeholder="Ask about his Go experience, AI agent work, or this codebase…"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            disabled={busy}
+          />
+          {busy ? (
+            <button
+              type="button"
+              className="rounded-lg border border-black/15 px-4 py-2 text-sm dark:border-white/20"
+              onClick={() => abortRef.current?.abort()}
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="rounded-lg bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black"
+              disabled={!draft.trim()}
+            >
+              Send
+            </button>
+          )}
+        </form>
       </div>
     </div>
   );
@@ -410,7 +453,9 @@ function Sidebar() {
       <NewsPanel />
 
       <div className="space-y-2 text-xs">
-        <p className="font-medium text-black/70 dark:text-white/70">Source code</p>
+        <p className="font-medium text-black/70 dark:text-white/70">
+          Source code
+        </p>
         <a
           href="https://github.com/notbobutah/GoReactChat"
           target="_blank"
@@ -466,13 +511,21 @@ function Sidebar() {
         </Link>
       </div>
 
-      <div className="space-y-2 text-xs">
-        <p className="font-medium text-black/70 dark:text-white/70">Embeddings</p>
+      <div className="flex flex-col items-start gap-2 text-xs">
+        <p className="font-medium text-black/70 dark:text-white/70">
+          Embeddings
+        </p>
         <Link
           href="/vectorplayground"
           className="text-black/60 underline decoration-black/20 underline-offset-2 hover:text-black hover:decoration-black/60 dark:text-white/60 dark:decoration-white/25 dark:hover:text-white"
         >
           Vector playground
+        </Link>
+        <Link
+          href="/attentionplayground"
+          className="text-black/60 underline decoration-black/20 underline-offset-2 hover:text-black hover:decoration-black/60 dark:text-white/60 dark:decoration-white/25 dark:hover:text-white"
+        >
+          Attention playground
         </Link>
       </div>
 
@@ -538,7 +591,8 @@ function Bubble({
 const SUGGESTIONS: { label: string; question: string }[] = [
   {
     label: "Production Go",
-    question: "Does he have production Go experience? Be specific about where and when.",
+    question:
+      "Does he have production Go experience? Be specific about where and when.",
   },
   {
     label: "AI agents",

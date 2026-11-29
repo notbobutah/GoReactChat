@@ -2,7 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import VectorPlaygroundPage, { metadata } from "@/app/vectorplayground/page";
+import { AlgorithmExplorer } from "@/components/vectors/algorithm-explorer";
 import { SearchResults, VectorPlayground } from "@/components/vectors/vector-playground";
+import { CATALOG } from "@/lib/algorithm-catalog";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -68,5 +70,43 @@ describe("SearchResults", () => {
     expect(t.match(/contains “cat”/g)).toHaveLength(1);
     expect(t).toContain("0.800");
     expect(t).toContain("1 sample contain the exact text");
+  });
+});
+
+describe("algorithms", () => {
+  const unit = (v: number[]) => v.map((x) => x / Math.hypot(...v));
+  const samples = [
+    { id: "a", text: "The cat sat.", vector: unit([1, 0.1, 0]) },
+    { id: "b", text: "A kitten played.", vector: unit([0.9, 0.3, 0]) },
+    { id: "c", text: "Markets fell.", vector: unit([0, 0, 1]) },
+  ];
+
+  it("catalogues every group and links each live entry to a section that exists", () => {
+    const html = renderToStaticMarkup(<VectorPlaygroundPage />);
+    for (const g of CATALOG) expect(text(html)).toContain(g.goal);
+    const explorer = renderToStaticMarkup(<AlgorithmExplorer samples={samples} />);
+    for (const a of CATALOG.flatMap((g) => g.algorithms)) {
+      if (a.shown.kind === "live") expect(explorer).toContain(`id="vp-${a.shown.section}"`);
+      if (a.shown.kind === "diagram") expect(explorer).toContain('id="vp-hnsw"');
+    }
+  });
+
+  it("draws the map without a query and waits for one elsewhere", () => {
+    const html = renderToStaticMarkup(<AlgorithmExplorer samples={samples} />);
+    expect(html).toContain('aria-label="PCA map of the samples"');
+    expect(html.match(/<circle[^>]*fill="#/g)).toHaveLength(3);
+    expect(text(html).match(/Run a query above/g)).toHaveLength(2);
+  });
+
+  it("fills every comparison once a query is embedded", () => {
+    const html = renderToStaticMarkup(
+      <AlgorithmExplorer samples={samples} initialQuery={{ text: "cat", tokens: [], vector: unit([1, 0, 0]) }} />,
+    );
+    const t = text(html);
+    for (const h of ["Dense (MiniLM, cosine)", "TF-IDF", "BM25", "Hybrid (RRF", "MMR", "int8 (scalar)", "binary (1 bit)"]) {
+      expect(t).toContain(h);
+    }
+    expect(t).toContain("appears literally in 1 of 3 samples");
+    expect(t).not.toContain("Run a query above");
   });
 });

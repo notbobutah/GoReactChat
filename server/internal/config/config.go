@@ -37,11 +37,14 @@ type Config struct {
 	// Absent or empty → the generic prompt.
 	DataDir string
 
-	// Retrieval. When enabled, documents are chunked, embedded via a local
-	// Ollama instance and searched in process; the model reaches them through a
-	// tool instead of reading them inline. Falls back to inlining when the
-	// embedder is unreachable.
+	// Retrieval. When enabled, documents are chunked, embedded locally and
+	// searched in process; the model reaches them through a tool instead of
+	// reading them inline. Falls back to inlining when the embedder is
+	// unreachable.
 	RAGEnabled bool
+	// Embedder is "ollama" (OllamaHost + EmbedModel, the local default) or
+	// "vectorlab" (the sidecar at VectorlabURL, all-MiniLM-L6-v2; the cluster).
+	Embedder   string
 	OllamaHost string
 	EmbedModel string
 	// Where embedding vectors are cached between runs. Set to "" to disable.
@@ -144,6 +147,7 @@ func Load() (*Config, error) {
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
 		DataDir:            env("DATA_DIR", "../data"),
 		RAGEnabled:         env("RAG", "on") != "off",
+		Embedder:           env("EMBEDDER", "ollama"),
 		OllamaHost:         env("OLLAMA_HOST", "http://localhost:11434"),
 		EmbedModel:         env("EMBED_MODEL", "nomic-embed-text"),
 		EmbedCacheDir:      env("EMBED_CACHE_DIR", "../data/.embeddings"),
@@ -198,6 +202,11 @@ func Load() (*Config, error) {
 	case "anthropic", "echo":
 	default:
 		return nil, fmt.Errorf("MODEL_CLIENT must be 'anthropic' or 'echo', got %q", c.ModelClient)
+	}
+	switch c.Embedder {
+	case "ollama", "vectorlab":
+	default:
+		return nil, fmt.Errorf("EMBEDDER must be 'ollama' or 'vectorlab', got %q", c.Embedder)
 	}
 	if c.Port <= 0 || c.Port > 65535 {
 		return nil, fmt.Errorf("PORT must be in [1, 65535], got %d", c.Port)

@@ -41,6 +41,34 @@ _HIDDEN = "/encoder/layer.{}/output/LayerNorm/Add_1_output_0"
 _WORD = "/embeddings/word_embeddings/Gather_output_0"
 
 
+def cpu_threads() -> int:
+    """Threads for ONNX Runtime: the container's CPU limit, not the node's cores.
+
+    ORT sizes its pool from the cores it can see. In a pod limited to one CPU
+    on a four-core node that is four threads sharing one CPU's quota, and CFS
+    throttling turns them into a stall: indexing lumid's 1,353 passages took
+    nine minutes that way. VECTORLAB_THREADS overrides.
+    """
+    if v := os.environ.get("VECTORLAB_THREADS", "").strip():
+        return max(1, int(v))
+    try:  # cgroup v2: "<quota> <period>" or "max <period>"
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            return max(1, int(int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, len(os.sched_getaffinity(0)))
+
+
+def session_options() -> ort.SessionOptions:
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = cpu_threads()
+    opts.inter_op_num_threads = 1
+    return opts
+
+
 class AttentionModel:
     def __init__(self, model_dir: str) -> None:
         graph = onnx.load(os.path.join(model_dir, "model.onnx"))
@@ -55,7 +83,7 @@ class AttentionModel:
             graph.graph.output.append(onnx.ValueInfoProto(name=name))
         # A second copy of the model sits beside Chroma's; without the arena
         # it costs the weights and little more, which keeps the pod in budget.
-        opts = ort.SessionOptions()
+        opts = session_options()
         opts.enable_cpu_mem_arena = False
         self.session = ort.InferenceSession(graph.SerializeToString(), opts, providers=["CPUExecutionProvider"])
         del graph

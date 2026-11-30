@@ -375,9 +375,11 @@ layout does not always say which bullets belong to which role.
 
 ### Retrieval
 
-Documents are chunked (~600 chars, section-aware), embedded by a **local
-Ollama** instance, and searched in process. The model reaches them through one
-recall tool, `search_documents`.
+Documents are chunked (~600 chars, section-aware), embedded **locally**, and
+searched in process. The model reaches them through one recall tool,
+`search_documents`. Locally the embedder is Ollama (`nomic-embed-text`); in the
+cluster it is the vectorlab sidecar (`all-MiniLM-L6-v2`, `EMBEDDER=vectorlab`),
+which already runs in the API pod for the playgrounds.
 
 ```bash
 ollama serve && ollama pull nomic-embed-text   # once
@@ -387,14 +389,15 @@ make rag-check                                  # see what retrieval returns
 | Decision | Reason |
 |---|---|
 | In-process vector store, not Chroma | ChromaDB has no embedded mode outside Python; from Go it would mean a container. At tens of chunks a linear cosine scan is exact and microseconds — an ANN index would add a dependency and recall error for nothing. Swap the scan behind `Search` if the corpus ever grows past a few thousand chunks. |
-| Local embeddings (Ollama) | The résumé is personal data. Local embedding keeps it off a vendor's servers and needs no API key. |
+| Local embeddings (Ollama, or the vectorlab sidecar) | The résumé is personal data. Local embedding keeps it off a vendor's servers and needs no API key. In the cluster the sidecar does it inside the pod, so there is no Ollama to run. MiniLM is the smaller model (384 dimensions against 768); on `make rag-check`'s seven questions the two models each placed a better passage first on about two, and MiniLM indexed in 13 s against 46 s. |
+| Index built after boot | Embedding ~1,350 passages takes minutes on a pod's CPU budget and the API deploys with `Recreate`, so blocking boot on it would be minutes of downtime per deploy. The service starts with the documents inlined and swaps in the retrieval prompt and tools when each index is ready (`chat.Grounding`). |
 | Chunks ~600 chars | An embedding averages everything in the passage, so a big chunk answers every query mediocrely. The whole 8.8k-char résumé as one chunk lost every query to the job description; splitting it fixed that. |
 | `Recall: true` on the tool | Marks it a silent context loader, so the orchestrator drops the "let me look that up…" preamble and keeps a substantial one as a thinking block (§4). |
 | Results balanced across documents | Pure relevance ranking is the wrong objective for a comparison. A posting saturated with "Go" beats a résumé that lists Go once, so "do I have the Go experience they want?" would retrieve only the demand side. Each document gets a quota of the top-k; an explicit `document` filter overrides it. |
 | Boilerplate stripped at ingest | A trademark footer that outranks a job requirement is a retrieval bug. Inline-image placeholders, tracking links and legal footers are dropped. |
 
-Retrieval degrades rather than fails. If Ollama is unreachable, the boot log
-says so and the full documents are inlined in the system prompt instead — at
+Retrieval degrades rather than fails. If the embedder is unreachable, the log
+says so and the full documents stay inlined in the system prompt — at
 this corpus size that is a legitimate fallback, costing tokens rather than
 answers. `RAG=off` forces it.
 
@@ -541,6 +544,7 @@ Read from the environment only — see `.env.example`.
 | `DATA_DIR` | `../data` | Grounding documents (§5). |
 | `PROJECT_DOC` | `../README.md` | Delivered-work document indexed as evidence (§5). Empty disables it. |
 | `RAG` | `on` | `off` inlines the documents instead of retrieving them. |
+| `EMBEDDER` | `ollama` | `ollama` or `vectorlab` (the sidecar at `VECTORLAB_URL`, `all-MiniLM-L6-v2`). The cache keys on the model, so switching re-embeds. |
 | `OLLAMA_HOST` / `EMBED_MODEL` | `http://localhost:11434` / `nomic-embed-text` | Local embedder for retrieval. |
 | `EMBED_CACHE_DIR` | `../data/.embeddings` | Persisted vectors. Empty disables caching. |
 
@@ -904,7 +908,7 @@ TLS terminates at the ingress, which is why the Go server speaks h2c.
 |---|---|---|
 | Replicas (API) | 1, `strategy: Recreate` | The rate limiter and the in-memory half of the token budget are per-process. A second pod hands out the full per-minute allowance independently, so the global cap silently doubles — and a rolling update does exactly that for the length of the rollout. Scaling out means moving the limiter behind Redis first (§8). |
 | Auth | none, `AUTH_MODE=dev` | It is a résumé; a login in front of it defeats the purpose. The limits in `deploy/configmap.yaml` are what stands in for authentication (§8) — treat them as the security boundary, not as tuning. |
-| Retrieval | `RAG=off` | Embeddings are generated locally through Ollama and there is no Ollama in this cluster. The fallback inlines the corpus in the prompt, which costs tokens rather than answers; what is actually lost is `search_go_docs`, since the Go documentation is far too large to inline (§5). |
+| Retrieval | `RAG=on`, `EMBEDDER=vectorlab` | Embedded by the vectorlab sidecar inside the pod (there is no Ollama here). The index builds after boot, so the service is up at once with the documents inlined; `search_documents` arrives about a minute later and `search_go_docs` a few minutes after that. The image build fetches the Go documentation, which is gitignored (§5). |
 | Filesystem | read-only root, both pods | Nothing is written at runtime. The client gets one `emptyDir` at `.next/cache`, which `next/image` needs to optimize the sidebar image. |
 | Streaming | `proxy-buffering: "off"` on the ingress | With buffering on, nginx holds the response until the handler finishes: the stream still works, it just stops being a stream. |
 | Secrets | created imperatively, never in a file | The repository is public. `deploy/secret.example.yaml` is a template that documents the two keys and deliberately contains neither. |

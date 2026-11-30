@@ -113,15 +113,16 @@ character cap, per-conversation message cap. Treat them as the security
 boundary, not as tuning. `AUTH_MODE` is `dev`, which means the bearer token is
 trusted as the user id; every visitor therefore shares one scope.
 
-**Retrieval is off here (`RAG=off`).** Embeddings are generated locally through
-Ollama, and there is no Ollama in this cluster. With `RAG=on` the service would
-spend its boot discovering that and fall back anyway. The fallback inlines the
-corpus in the system prompt, which costs tokens rather than answers — what is
-actually lost is the `search_go_docs` tool, because the Go documentation is far
-too large to inline. Turning it on means running Ollama with `nomic-embed-text`
-in-cluster (a Deployment plus a PVC for the model), pointing `OLLAMA_HOST` at
-it, and accepting a few minutes of indexing on every boot unless the embedding
-cache is given a writable volume.
+**Retrieval is on, through the vectorlab sidecar (`EMBEDDER=vectorlab`).**
+There is no Ollama in this cluster; the sidecar that serves the playgrounds
+embeds the documents instead, inside the pod. The index is built after boot:
+the service answers immediately with the documents inlined in the prompt, then
+gains `search_documents` (~1 minute) and `search_go_docs` (a few minutes,
+~1,140 passages). Nothing is cached between pods, so each deploy rebuilds it.
+The sidecar runs that work on one thread under a two-CPU limit, which keeps a
+CPU free for its probes and for playground visitors meanwhile. The Go
+documentation is fetched during the image build, since `data/reference/` is
+gitignored.
 
 **The database is external.** Neon, reached over TLS from the pod. Nothing in
 the cluster stores state for this app, so a namespace wipe costs nothing but a

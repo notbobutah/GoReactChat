@@ -37,6 +37,14 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/lumid ./cmd/lumid
 
+# The Go documentation that `search_go_docs` searches. data/reference/ is
+# gitignored (it is fetched, not authored), so a CI checkout does not have it;
+# fetch it here instead. A fetch failure must not block a deploy: the image is
+# built without it and the service logs that Go documentation search is off.
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/data && \
+    (go run ./cmd/fetchrefs -data /out/data || echo "WARNING: Go reference docs not fetched; search_go_docs will be off")
+
 # --- runtime ----------------------------------------------------------------
 # distroless/static: no shell, no package manager, nothing to exec into. It
 # ships the CA bundle, which the Anthropic client needs for TLS.
@@ -52,9 +60,10 @@ COPY --from=build /out/lumid /usr/local/bin/lumid
 # The grounding corpus and the README that stands as evidence of delivered work.
 # Both are read once at boot and never written, which is why they can live on a
 # read-only root filesystem. `data/.embeddings` is excluded by .dockerignore:
-# the vector cache is only useful next to a reachable embedder, and there is no
-# Ollama in the cluster (see deploy/README.md).
+# a local cache is keyed to the local embedder (Ollama), and the cluster embeds
+# through the vectorlab sidecar instead (see deploy/README.md).
 COPY data/ /app/data/
+COPY --from=build /out/data/ /app/data/
 COPY README.md /app/README.md
 
 # The server binds 127.0.0.1 by default — correct for a local run, unreachable

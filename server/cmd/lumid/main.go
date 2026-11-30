@@ -145,89 +145,36 @@ func run(logger *slog.Logger) error {
 	}
 
 	// --- retrieval -----------------------------------------------------------
-	// Documents are chunked, embedded locally via Ollama, and searched in
-	// process. Nothing leaves the machine: the résumé is personal data, and a
-	// local embedder keeps it off a vendor's servers.
+	// Documents are chunked, embedded locally, and searched in process. Nothing
+	// leaves the machine (or, in the cluster, the pod): the résumé is personal
+	// data, and a local embedder keeps it off a vendor's servers. Locally that
+	// is Ollama; in the cluster it is the vectorlab sidecar (EMBEDDER).
 	//
-	// If the embedder is unreachable, fall back to inlining the documents in the
-	// system prompt rather than starting with a retrieval tool that errors on
-	// every call. The corpus is small enough that inlining is a legitimate
-	// fallback, not a degraded one — it costs tokens, not answers.
-	systemPrompt := docs.SystemPrompt()
-	var tools []orchestrator.ToolDef
-
+	// The service starts with the documents inlined in the system prompt and
+	// builds the index in the background, swapping in the retrieval prompt and
+	// search tools when it is ready (chat.Grounding). Embedding ~1,350 passages
+	// takes minutes on the pod's CPU budget, and the deployment is Recreate, so
+	// waiting for it at boot would be minutes of downtime on every deploy.
+	// Inlining is a legitimate fallback, not a degraded one — the corpus is
+	// small enough that it costs tokens, not answers — and it is also where
+	// the service stays if the embedder never becomes reachable.
+	grounding := chat.NewGrounding(docs.SystemPrompt(), nil)
 	if cfg.RAGEnabled && !docs.Empty() {
-		ollama := rag.NewOllamaEmbedder(cfg.OllamaHost, cfg.EmbedModel)
-		// Vectors are cached on disk between runs. The Go documentation is a
-		// thousand-odd passages that never change between restarts; without
-		// this, every boot re-embeds them for nothing.
-		cache := rag.LoadEmbeddingCache(cfg.EmbedCacheDir, ollama.Model())
-		embedder := &rag.CachedEmbedder{Inner: ollama, Cache: cache}
-		defer func() {
-			if err := cache.Save(); err != nil {
-				logger.Warn("embedding cache not saved — next boot will re-embed", "error", err)
-			}
-		}()
-
-		if err := ollama.Available(ctx); err != nil {
-			logger.Warn("retrieval disabled — falling back to inlining the documents in the prompt",
-				"error", err, "hint", "start `ollama serve` and run `ollama pull "+ollama.Model()+"`")
-		} else {
-			indexCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-			index, err := rag.Index(indexCtx, docs, embedder)
-			cancel()
-			switch {
-			case err != nil:
-				logger.Warn("indexing failed — falling back to inlining the documents in the prompt",
-					"error", err)
-			case index.Empty():
-				logger.Warn("index is empty — falling back to inlining the documents in the prompt")
-			default:
-				tools = append(tools, rag.SearchTool(index))
-
-				// External reference material (the Go documentation) gets its
-				// own index and its own tool. Keeping it out of the candidate's
-				// index is what stops a passage from the spec being cited as
-				// the candidate's experience.
-				refPrompt := ""
-				if refs, err := reference.Load(cfg.DataDir); err != nil {
-					logger.Warn("reference documents unreadable — continuing without them", "error", err)
-				} else if !refs.Empty() {
-					refIndex, err := indexReference(ctx, refs, embedder)
-					if err != nil {
-						logger.Warn("reference indexing failed — continuing without it", "error", err)
-					} else {
-						tools = append(tools, reference.SearchTool(refIndex))
-						refPrompt = reference.PromptSection(refs)
-						logger.Info("reference index built",
-							"chunks", refIndex.Len(), "documents", reference.Summary(refs))
-					}
-				} else {
-					logger.Info("no reference documents cached — run `make refs` to enable Go documentation search",
-						"dir", reference.Dir(cfg.DataDir))
-				}
-
-				systemPrompt = rag.SystemPrompt(docs, index, refPrompt)
-				logger.Info("retrieval index built",
-					"chunks", index.Len(), "embed_model", ollama.Model(),
-					"host", cfg.OllamaHost, "cached_vectors", cache.Len())
-			}
-		}
+		go buildRetrieval(ctx, cfg, docs, grounding, logger)
 	}
 
 	deps := chat.Deps{
-		Store:        st,
-		Client:       client,
-		RateLimiter:  rateLimiter,
-		ModelConfig:  modelConfig,
-		Budget:       tokens,
-		MaxMessages:  cfg.MaxMessagesPerConversation,
-		SystemPrompt: systemPrompt,
+		Store:       st,
+		Client:      client,
+		RateLimiter: rateLimiter,
+		ModelConfig: modelConfig,
+		Budget:      tokens,
+		MaxMessages: cfg.MaxMessagesPerConversation,
+		Grounding:   grounding,
 		// The grounding documents are inlined in the system prompt and identical
 		// on every turn, so without this each turn pays full price to reprocess
 		// the same tens of thousands of tokens.
 		CacheSystemPrompt: cfg.PromptCaching,
-		Tools:             tools,
 		Logger:            logger,
 	}
 	// The echo client would "title" a conversation with its own canned reply.
@@ -400,6 +347,92 @@ func withCORS(next http.Handler, origins []string) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// buildRetrieval indexes the documents, then the Go reference material, and
+// swaps each into grounding as it becomes searchable. On any failure the
+// service keeps what it has, which at worst is the inlined documents.
+func buildRetrieval(ctx context.Context, cfg *config.Config, docs *corpus.Corpus, grounding *chat.Grounding, logger *slog.Logger) {
+	inner, host, hint := pickEmbedder(cfg)
+	// Vectors are cached on disk between runs where the filesystem allows it.
+	// The Go documentation is a thousand-odd passages that never change between
+	// restarts; without this, every boot re-embeds them for nothing.
+	cache := rag.LoadEmbeddingCache(cfg.EmbedCacheDir, inner.Model())
+	embedder := &rag.CachedEmbedder{Inner: inner, Cache: cache}
+	save := func() {
+		if err := cache.Save(); err != nil {
+			logger.Warn("embedding cache not saved — next boot will re-embed", "error", err)
+		}
+	}
+
+	logger.Info("retrieval index building in the background — documents are inlined until it is ready",
+		"embedder", cfg.Embedder, "host", host)
+	if err := inner.Available(ctx); err != nil {
+		logger.Warn("retrieval disabled — the documents stay inlined in the prompt", "error", err, "hint", hint)
+		return
+	}
+
+	start := time.Now()
+	indexCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	index, err := rag.Index(indexCtx, docs, embedder)
+	cancel()
+	switch {
+	case err != nil:
+		logger.Warn("indexing failed — the documents stay inlined in the prompt", "error", err)
+		return
+	case index.Empty():
+		logger.Warn("index is empty — the documents stay inlined in the prompt")
+		return
+	}
+	tools := []orchestrator.ToolDef{rag.SearchTool(index)}
+	grounding.Set(rag.SystemPrompt(docs, index, ""), tools)
+	save()
+	logger.Info("retrieval index built", "chunks", index.Len(), "embedder", cfg.Embedder,
+		"embed_model", inner.Model(), "host", host, "cached_vectors", cache.Len(), "took", time.Since(start).Round(time.Second).String())
+
+	// External reference material (the Go documentation) gets its own index and
+	// its own tool. Keeping it out of the candidate's index is what stops a
+	// passage from the spec being cited as the candidate's experience.
+	refs, err := reference.Load(cfg.DataDir)
+	switch {
+	case err != nil:
+		logger.Warn("reference documents unreadable — continuing without them", "error", err)
+		return
+	case refs.Empty():
+		logger.Info("no reference documents cached — run `make refs` to enable Go documentation search",
+			"dir", reference.Dir(cfg.DataDir))
+		return
+	}
+	start = time.Now()
+	refIndex, err := indexReference(ctx, refs, embedder)
+	if err != nil {
+		logger.Warn("reference indexing failed — continuing without it", "error", err)
+		return
+	}
+	// A fresh slice: the one handed to grounding above is never modified.
+	grounding.Set(rag.SystemPrompt(docs, index, reference.PromptSection(refs)),
+		[]orchestrator.ToolDef{tools[0], reference.SearchTool(refIndex)})
+	save()
+	logger.Info("reference index built", "chunks", refIndex.Len(), "documents", reference.Summary(refs),
+		"took", time.Since(start).Round(time.Second).String())
+}
+
+// availableEmbedder is an embedder that can say, before indexing starts,
+// whether it is reachable.
+type availableEmbedder interface {
+	rag.Embedder
+	Available(ctx context.Context) error
+}
+
+// pickEmbedder returns the configured embedder, where it lives (for the log),
+// and what to do when it is not reachable.
+func pickEmbedder(cfg *config.Config) (availableEmbedder, string, string) {
+	if cfg.Embedder == "vectorlab" {
+		return rag.NewVectorlabEmbedder(cfg.VectorlabURL), cfg.VectorlabURL,
+			"set VECTORLAB_URL and start the sidecar (`make vectorlab-up`)"
+	}
+	e := rag.NewOllamaEmbedder(cfg.OllamaHost, cfg.EmbedModel)
+	return e, cfg.OllamaHost, "start `ollama serve` and run `ollama pull " + e.Model() + "`"
 }
 
 // indexReference embeds the reference corpus. It gets a longer budget than the

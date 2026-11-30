@@ -147,3 +147,33 @@ def test_contextual_rejects_missing_and_multi_piece_words(client):
     assert split.status_code == 400 and "pieces" in split.json()["detail"]
     one = client.post("/contextual", json={"texts": ["A cat."], "word": "cat"})
     assert one.status_code == 422
+
+
+# --- batch embedding for lumid's RAG index -------------------------------------
+
+
+def test_embed_batch_matches_single_embeddings(client):
+    texts = ["Dogs love to play fetch.", "Goroutines are cheap.", "x" * 3000]
+    r = client.post("/embed-batch", json={"texts": texts})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["model"] == "all-MiniLM-L6-v2" and body["dimensions"] == 384
+    assert len(body["vectors"]) == 3
+    single = client.post("/embed", json={"text": texts[0]}).json()["vector"]
+    assert all(math.isclose(a, b, abs_tol=1e-5) for a, b in zip(body["vectors"][0], single))
+
+
+def test_embed_batch_limits(client):
+    assert client.post("/embed-batch", json={"texts": []}).status_code == 422
+    assert client.post("/embed-batch", json={"texts": ["a"] * 129}).status_code == 422
+    assert client.post("/embed-batch", json={"texts": ["ok", "  "]}).status_code == 400
+    assert client.post("/embed-batch", json={"texts": ["y" * 8001]}).status_code == 400
+
+
+def test_threads_follow_the_override(monkeypatch):
+    import attention
+
+    monkeypatch.setenv("VECTORLAB_THREADS", "3")
+    assert attention.cpu_threads() == 3
+    monkeypatch.delenv("VECTORLAB_THREADS")
+    assert attention.cpu_threads() >= 1

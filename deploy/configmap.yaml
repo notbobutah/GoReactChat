@@ -29,15 +29,15 @@ data:
   EFFORT: "medium"
 
   # --- retrieval ------------------------------------------------------------
-  # Off in the cluster. Retrieval embeds locally through Ollama, and there is no
-  # Ollama here — with RAG=on the service would spend its boot discovering that
-  # and fall back anyway. Off is the same outcome, stated up front.
+  # On, embedding through the vectorlab sidecar (all-MiniLM-L6-v2) rather than
+  # Ollama, which the cluster does not run. The documents never leave the pod.
   #
-  # The fallback is not a degraded mode: the corpus is small enough to inline in
-  # the system prompt, which costs tokens rather than answers. What is actually
-  # lost is the `search_go_docs` tool, since the Go documentation is far too
-  # large to inline. deploy/README.md has what it would take to turn this on.
-  RAG: "off"
+  # The index is built in the background after boot: the service is up at once
+  # with the documents inlined in the prompt, gains `search_documents` about a
+  # minute later and `search_go_docs` a few minutes after that (the Go docs are
+  # ~1,140 passages). Nothing is cached between pods, so every deploy rebuilds.
+  RAG: "on"
+  EMBEDDER: "vectorlab"
   EMBED_CACHE_DIR: ""
 
   # --- limits ---------------------------------------------------------------

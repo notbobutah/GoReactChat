@@ -140,6 +140,12 @@ spec:
               value: "127.0.0.1"
             - name: VECTORLAB_PORT
               value: "8000"
+            # ONNX Runtime threads. One, under a two-CPU limit: lumid's index
+            # build after each deploy keeps one CPU busy for a few minutes, and
+            # the other stays free for the probes (each exec starts a Python)
+            # and for visitors to the playgrounds.
+            - name: VECTORLAB_THREADS
+              value: "1"
           volumeMounts:
             - name: vectorlab-tmp
               mountPath: /tmp
@@ -156,14 +162,14 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
           resources:
-            # ~540Mi resident: the ONNX model twice, once inside Chroma for
-            # embeddings and once with its attention weights exposed
-            # (vectorlab/attention.py).
+            # ~410Mi idle (the ONNX model twice: once for embeddings, once with
+            # its attention weights exposed, vectorlab/attention.py), ~820Mi
+            # at the peak of lumid's index build.
             requests:
               cpu: "50m"
               memory: "576Mi"
             limits:
-              cpu: "1"
+              cpu: "2"
               memory: "1Gi"
       volumes:
         - name: vectorlab-tmp

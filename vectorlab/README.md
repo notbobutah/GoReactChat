@@ -1,6 +1,7 @@
 # vectorlab
 
-The backend of `/vectorplayground` and `/attentionplayground`. It turns a
+The backend of `/vectorplayground` and `/attentionplayground`, and the cluster's
+embedder for the chat's retrieval index. It turns a
 sentence into a vector, keeps the vectors in an in-memory ChromaDB collection,
 searches them, and shows the model's attention weights.
 
@@ -36,6 +37,7 @@ limits. In the cluster it runs as a sidecar in the `lumi-go-api` pod
 | `POST /reset` | `POST /reset` | Back to the example sentences |
 | `POST /attention` `{text}` | `POST /attention` | Every head's weights in thousandths, up to 32 tokens (160 characters) |
 | `POST /contextual` `{texts, word}` | `POST /contextual` | One word in 2–4 sentences: cosine between its vectors at each layer |
+| — (not proxied) | `POST /embed-batch` `{texts}` | Up to 128 unit vectors in one call; lumid's RAG index (`EMBEDDER=vectorlab`) |
 
 ## Local
 

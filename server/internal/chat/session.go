@@ -70,6 +70,10 @@ type Deps struct {
 	MaxMessages int
 	// Overrides the default system prompt when set.
 	SystemPrompt string
+	// Grounding, when set, supplies the system prompt and the extra tools on
+	// every turn instead of SystemPrompt and Tools, so they can change while
+	// the service runs (see Grounding).
+	Grounding *Grounding
 	// CacheSystemPrompt caches the tools+system prefix at the provider.
 	CacheSystemPrompt bool
 	Logger            *slog.Logger
@@ -169,7 +173,10 @@ func (s *Session) Send(ctx context.Context, scope store.Scope, in SendInput, emi
 		return fmt.Errorf("load history: %w", err)
 	}
 
-	system := s.deps.SystemPrompt
+	system, tools := s.deps.SystemPrompt, s.deps.Tools
+	if s.deps.Grounding != nil {
+		system, tools = s.deps.Grounding.Get()
+	}
 	if system == "" {
 		system = defaultSystemPrompt
 	}
@@ -187,7 +194,7 @@ func (s *Session) Send(ctx context.Context, scope store.Scope, in SendInput, emi
 		Budget:      s.deps.Budget,
 		Messages:    toOrchestratorMessages(history),
 		System:      system,
-		Tools:       s.deps.Tools,
+		Tools:       tools,
 		CacheSystem: s.deps.CacheSystemPrompt,
 	}, func(ev orchestrator.Event) error {
 		switch ev.Type {

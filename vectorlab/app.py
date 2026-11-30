@@ -22,10 +22,15 @@ import os
 import threading
 from contextlib import asynccontextmanager
 import uuid
+from functools import cached_property
 from typing import Any
 
+import numpy as np
+import onnxruntime as ort
+from tokenizers import Tokenizer
+
 import chromadb
-from attention import MAX_CONTEXT_TEXTS, AttentionModel
+from attention import MAX_CONTEXT_TEXTS, AttentionModel, session_options
 from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -76,9 +81,61 @@ class ContextIn(BaseModel):
     word: str = Field(min_length=1, max_length=40)
 
 
+# The Go server's retrieval index (server/internal/rag) embeds its passages here.
+# Not proxied to visitors: only lumid, in the same pod, calls it.
+MAX_BATCH = 128
+MAX_PASSAGE_CHARS = 8000
+
+
+class BatchIn(BaseModel):
+    texts: list[str] = Field(min_length=1, max_length=MAX_BATCH)
+
+
 class SearchIn(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_TEXT_CHARS)
     k: int = Field(default=5, ge=1, le=MAX_RESULTS)
+
+
+class Embedder(ONNXMiniLM_L6_V2):
+    """Chroma's default embedder, sized for a small pod. Same model, same vectors.
+
+    Two changes. Its thread pool follows the container's CPU limit (see
+    attention.cpu_threads). And it pads each batch to its longest text instead
+    of always to 256 tokens: pooling is masked, so the vectors are identical,
+    but a 15-token sentence no longer pays for 256.
+    """
+
+    def _path(self, name: str) -> str:
+        return os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, name)
+
+    @cached_property
+    def tokenizer(self) -> Tokenizer:
+        tok = Tokenizer.from_file(self._path("tokenizer.json"))
+        tok.enable_truncation(max_length=256)
+        tok.enable_padding(pad_id=0, pad_token="[PAD]")
+        return tok
+
+    def _forward(self, documents: list[str], batch_size: int = 32) -> np.ndarray:
+        # Chroma's own version, but encoding each batch together so it pads to
+        # the batch's longest text rather than to a fixed 256.
+        out = []
+        for i in range(0, len(documents), batch_size):
+            enc = self.tokenizer.encode_batch(documents[i : i + batch_size])
+            ids = np.array([e.ids for e in enc], dtype=np.int64)
+            mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
+            hidden = self.model.run(None, {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)})[0]
+            m = mask[:, :, None].astype(np.float32)
+            pooled = (hidden * m).sum(1) / np.clip(m.sum(1), 1e-9, None)
+            out.append(self._normalize(pooled).astype(np.float32))
+        return np.concatenate(out)
+
+    @cached_property
+    def model(self) -> ort.InferenceSession:
+        opts = session_options()
+        # The arena keeps the peak of a 32-passage batch (~400MB) for the life
+        # of the process; without it the pod returns to its idle footprint.
+        opts.enable_cpu_mem_arena = False
+        return ort.InferenceSession(self._path("model.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
 def _clean(text: str) -> str:
@@ -97,7 +154,7 @@ class Lab:
     """
 
     def __init__(self, seed: list[str] | None = None) -> None:
-        self.embedder = ONNXMiniLM_L6_V2()
+        self.embedder = Embedder()
         # The first call downloads the model if it is not baked in (tests,
         # local runs); the attention view reads the same files.
         self.embedder(["warm"])
@@ -121,6 +178,11 @@ class Lab:
 
     def embed(self, text: str) -> list[float]:
         return [float(x) for x in self.embedder([text])[0]]
+
+    def embed_many(self, texts: list[str]) -> list[list[float]]:
+        # The model reads at most 256 tokens of each text; anything past that
+        # is ignored, which is why the caller keeps its passages short.
+        return [[float(x) for x in v] for v in self.embedder(texts)]
 
     def describe(self, text: str) -> dict[str, Any]:
         return {"text": text, "tokens": self.tokens(text), "vector": self.embed(text)}
@@ -260,6 +322,15 @@ def create_app(lab: Lab | None = None) -> FastAPI:
     def embed(body: TextIn) -> dict[str, Any]:
         """A vector without storing it — the 'what does this look like' button."""
         return get().describe(_clean(body.text))
+
+    @app.post("/embed-batch")
+    def embed_batch(body: BatchIn) -> dict[str, Any]:
+        """Unit vectors for many passages, in order. For lumid's RAG index."""
+        if any(not t.strip() or len(t) > MAX_PASSAGE_CHARS for t in body.texts):
+            raise HTTPException(
+                status_code=400, detail=f"every text must be non-empty and at most {MAX_PASSAGE_CHARS} characters"
+            )
+        return {"model": MODEL, "dimensions": 384, "vectors": get().embed_many(body.texts)}
 
     @app.get("/samples")
     def samples() -> dict[str, Any]:

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/expona-ai/lumi-go/server/internal/corpus"
 )
@@ -28,9 +29,20 @@ func TestLiveRetrieval(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	embedder := NewOllamaEmbedder(os.Getenv("OLLAMA_HOST"), os.Getenv("EMBED_MODEL"))
+	// EMBEDDER=vectorlab (with VECTORLAB_URL) checks the cluster's embedder.
+	var embedder interface {
+		Embedder
+		Available(context.Context) error
+	}
+	if os.Getenv("EMBEDDER") == "vectorlab" {
+		v := NewVectorlabEmbedder(os.Getenv("VECTORLAB_URL"))
+		v.Wait = 5 * time.Second
+		embedder = v
+	} else {
+		embedder = NewOllamaEmbedder(os.Getenv("OLLAMA_HOST"), os.Getenv("EMBED_MODEL"))
+	}
 	if err := embedder.Available(ctx); err != nil {
-		t.Skipf("ollama unavailable: %v", err)
+		t.Skipf("embedder unavailable: %v", err)
 	}
 
 	docs, skipped, err := corpus.Load(dataDir)

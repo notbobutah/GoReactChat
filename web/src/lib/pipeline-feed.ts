@@ -33,7 +33,15 @@ export type Telemetry = {
   seq: number;
   task: string;
   time: string;
-  body: { kind: string; name?: string; text?: string; status?: string; role?: string; costUsd?: number; turns?: number };
+  body: {
+    kind: string;
+    name?: string;
+    text?: string;
+    status?: string;
+    role?: string;
+    costUsd?: number;
+    turns?: number;
+  };
 };
 
 export type FileChange = { path: string; action: string; purpose: string };
@@ -99,10 +107,52 @@ export type CardFile = {
  * GitHub content is still cached for up to five minutes, which is why the page
  * labels the live view with the snapshot time rather than pretending to be live.
  */
-export async function fetchFeed<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`${url}?t=${Math.floor(Date.now() / 15_000)}`, { signal, cache: "no-store" });
+export async function fetchFeed<T>(
+  url: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const res = await fetch(`${url}?t=${Math.floor(Date.now() / 15_000)}`, {
+    signal,
+    cache: "no-store",
+  });
   if (!res.ok) throw new Error(`feed ${res.status} ${res.statusText}`);
   return (await res.json()) as T;
+}
+
+const arr = <T>(v: T[] | null | undefined): T[] => (Array.isArray(v) ? v : []);
+
+/**
+ * The feed is written by another program (agentic-pipeline's `ap feed`), so
+ * its lists are not trusted to be arrays. A card cancelled before any plan or
+ * agent run once published "plans": null, and one .map on it took the whole
+ * page down. Every list the page iterates is defaulted here, at the boundary.
+ */
+export function normalizeIndex(raw: FeedIndex): FeedIndex {
+  const p = raw.pipeline ?? ({} as FeedIndex["pipeline"]);
+  return {
+    ...raw,
+    pipeline: {
+      ...p,
+      handlers: arr(p.handlers),
+      components: arr(p.components),
+    },
+    cards: arr(raw.cards).map((c) => ({ ...c, components: arr(c.components) })),
+  };
+}
+
+export function normalizeCard(raw: CardFile): CardFile {
+  const card = raw.card ?? ({} as Card);
+  return {
+    ...raw,
+    card: {
+      ...card,
+      components: arr(card.components),
+      acceptanceCriteria: arr(card.acceptanceCriteria),
+      guidance: card.guidance == null ? card.guidance : arr(card.guidance),
+    },
+    events: arr(raw.events),
+    telemetry: arr(raw.telemetry),
+  };
 }
 
 export function cardUrl(indexUrl: string, file: string): string {
@@ -126,13 +176,34 @@ export type StageId = (typeof STAGES)[number]["id"];
 
 export function stageOf(type: string): StageId | null {
   const t = type.replace(/^ap\./, "").replace(/\.v\d+$/, "");
-  if (t === "work.completed" || t.startsWith("deployment.") || t === "changeset.merged" || t === "change.merged") return "done";
+  if (
+    t === "work.completed" ||
+    t.startsWith("deployment.") ||
+    t === "changeset.merged" ||
+    t === "change.merged"
+  )
+    return "done";
   if (/^work\.(item\.assigned|request|repos)/.test(t)) return "intake";
-  if (/^work\.plan\.(requested)$/.test(t) || t.startsWith("agent.") || t.startsWith("policy.")) return null; // follows its parent
-  if (/^work\.plan\.(proposed|revision|approved|rejected)/.test(t) || t.startsWith("command.")) return "approval";
-  if (t === "devsession.ready_for_review" || t === "changeset.ready" || t.startsWith("change.review")) return "review";
+  if (
+    /^work\.plan\.(requested)$/.test(t) ||
+    t.startsWith("agent.") ||
+    t.startsWith("policy.")
+  )
+    return null; // follows its parent
+  if (
+    /^work\.plan\.(proposed|revision|approved|rejected)/.test(t) ||
+    t.startsWith("command.")
+  )
+    return "approval";
+  if (
+    t === "devsession.ready_for_review" ||
+    t === "changeset.ready" ||
+    t.startsWith("change.review")
+  )
+    return "review";
   if (t.startsWith("pipeline.") || t.startsWith("diagnosis.")) return "verify";
-  if (t.startsWith("devsession.") || t.startsWith("changeset.")) return "coding";
+  if (t.startsWith("devsession.") || t.startsWith("changeset."))
+    return "coding";
   return null;
 }
 
@@ -197,14 +268,35 @@ const STATUS_BY_TYPE: Record<string, string> = {
 /** Parses feed timestamps (UTC or offset) to epoch ms, so ordering is by instant, not by string. */
 export const ms = (t: string) => Date.parse(t);
 
-export function project(events: FeedEvent[], telemetry: Telemetry[], until: number | null): View {
-  const v: View = { status: "received", stage: "intake", plans: [], waitingOnSponsor: false, tasks: [], costUsd: 0, sessions: [], changes: [], done: false };
+export function project(
+  events: FeedEvent[],
+  telemetry: Telemetry[],
+  until: number | null,
+): View {
+  const v: View = {
+    status: "received",
+    stage: "intake",
+    plans: [],
+    waitingOnSponsor: false,
+    tasks: [],
+    costUsd: 0,
+    sessions: [],
+    changes: [],
+    done: false,
+  };
   const tasks = new Map<string, AgentTask>();
   const changes = new Map<string, ChangeView>();
   const change = (component: string, repo = ""): ChangeView => {
     let c = changes.get(component);
     if (!c) {
-      c = { component, repo, commits: 0, iterations: 0, ready: false, merged: false };
+      c = {
+        component,
+        repo,
+        commits: 0,
+        iterations: 0,
+        ready: false,
+        merged: false,
+      };
       changes.set(component, c);
     }
     if (repo) c.repo = repo;
@@ -222,15 +314,28 @@ export function project(events: FeedEvent[], telemetry: Telemetry[], until: numb
         v.waitingOnSponsor = false;
         break;
       case "ap.work.plan.proposed.v1":
-        v.plans.push({ version: d.version as number, digest: d.digest as string, plan: d.plan as Plan, costUsd: d.costUsd as number });
+        v.plans.push({
+          version: d.version as number,
+          digest: d.digest as string,
+          plan: d.plan as Plan,
+          costUsd: d.costUsd as number,
+        });
         v.waitingOnSponsor = true;
         break;
       case "ap.work.plan.approved.v1":
-        v.approved = { version: d.version as number, approver: d.approver as string, digest: d.digest as string };
+        v.approved = {
+          version: d.version as number,
+          approver: d.approver as string,
+          digest: d.digest as string,
+        };
         v.waitingOnSponsor = false;
         break;
       case "ap.devsession.requested.v1":
-        v.sessions.push({ component: d.component as string, repo: d.repo as string, pathGlobs: (d.pathGlobs as string[]) ?? [] });
+        v.sessions.push({
+          component: d.component as string,
+          repo: d.repo as string,
+          pathGlobs: (d.pathGlobs as string[]) ?? [],
+        });
         change(d.component as string, d.repo as string);
         break;
       case "ap.devsession.commit.pushed.v1": {
@@ -249,7 +354,8 @@ export function project(events: FeedEvent[], telemetry: Telemetry[], until: numb
       }
       case "ap.pipeline.run.completed.v1": {
         const c = change(d.component as string);
-        if (!c.head || c.head === d.headSha) c.ci = d.conclusion === "success" ? "success" : "failure";
+        if (!c.head || c.head === d.headSha)
+          c.ci = d.conclusion === "success" ? "success" : "failure";
         break;
       }
       case "ap.devsession.iteration.started.v1":
@@ -268,15 +374,24 @@ export function project(events: FeedEvent[], telemetry: Telemetry[], until: numb
         break;
       }
       case "ap.deployment.completed.v1":
-        v.deployment = { conclusion: d.conclusion as string, url: d.url as string };
+        v.deployment = {
+          conclusion: d.conclusion as string,
+          url: d.url as string,
+        };
         break;
       case "ap.work.completed.v1":
         v.done = true;
         break;
       case "ap.agent.task.assigned.v1":
         tasks.set(d.taskId as string, {
-          taskId: d.taskId as string, agent: d.agent as string, model: d.model as string,
-          state: "running", costUsd: 0, turns: 0, tools: {}, started: e.time,
+          taskId: d.taskId as string,
+          agent: d.agent as string,
+          model: d.model as string,
+          state: "running",
+          costUsd: 0,
+          turns: 0,
+          tools: {},
+          started: e.time,
         });
         break;
       case "ap.agent.task.completed.v1": {
@@ -295,9 +410,14 @@ export function project(events: FeedEvent[], telemetry: Telemetry[], until: numb
     if (until !== null && ms(t.time) > until) continue;
     const task = tasks.get(t.task);
     if (!task) continue;
-    if (t.body.kind === "tool" && t.body.name) task.tools[t.body.name] = (task.tools[t.body.name] ?? 0) + 1;
+    if (t.body.kind === "tool" && t.body.name)
+      task.tools[t.body.name] = (task.tools[t.body.name] ?? 0) + 1;
     if (t.body.kind === "text" && t.body.text) task.lastText = t.body.text;
-    if (t.body.kind === "status" && t.body.status === "done" && task.state === "running") {
+    if (
+      t.body.kind === "status" &&
+      t.body.status === "done" &&
+      task.state === "running"
+    ) {
       task.turns = t.body.turns ?? task.turns;
     }
   }
@@ -316,95 +436,215 @@ export function describe(e: FeedEvent): { who: Who; text: string } | null {
   const str = (k: string) => String(d[k] ?? "");
   switch (e.type) {
     case "ap.work.item.assigned.v1":
-      return { who: "human", text: `${str("sponsor")} assigned ${str("key")} to the agent` };
+      return {
+        who: "human",
+        text: `${str("sponsor")} assigned ${str("key")} to the agent`,
+      };
     case "ap.work.item.commented.v1":
-      return { who: "human", text: `${str("author")} commented: “${truncate(str("body"), 140)}”` };
+      return {
+        who: "human",
+        text: `${str("author")} commented: “${truncate(str("body"), 140)}”`,
+      };
     case "ap.work.request.received.v1":
-      return { who: "pipeline", text: "Intake router turned the assignment into a work request" };
+      return {
+        who: "pipeline",
+        text: "Intake router turned the assignment into a work request",
+      };
     case "ap.work.request.accepted.v1":
-      return { who: "pipeline", text: "Eligibility checks passed: issue type, sponsor identity, acceptance criteria" };
+      return {
+        who: "pipeline",
+        text: "Eligibility checks passed: issue type, sponsor identity, acceptance criteria",
+      };
     case "ap.work.request.rejected.v1":
-      return { who: "pipeline", text: `Rejected at intake: ${str("reason")} (${str("detail")})` };
+      return {
+        who: "pipeline",
+        text: `Rejected at intake: ${str("reason")} (${str("detail")})`,
+      };
     case "ap.work.guidance.provided.v1":
-      return { who: "pipeline", text: `Recorded ${str("author")}'s comment as trusted guidance (${str("authorRole")})` };
+      return {
+        who: "pipeline",
+        text: `Recorded ${str("author")}'s comment as trusted guidance (${str("authorRole")})`,
+      };
     case "ap.work.repos.resolved.v1":
-      return { who: "pipeline", text: `Resolved repositories: ${((d.repos as { repo: string }[]) ?? []).map((r) => r.repo).join(", ")}` };
+      return {
+        who: "pipeline",
+        text: `Resolved repositories: ${((d.repos as { repo: string }[]) ?? []).map((r) => r.repo).join(", ")}`,
+      };
     case "ap.work.plan.requested.v1":
-      return { who: "pipeline", text: `Requested implementation plan v${str("version")}${d.revisionFeedback ? ` with feedback: “${truncate(str("revisionFeedback"), 100)}”` : ""}` };
+      return {
+        who: "pipeline",
+        text: `Requested implementation plan v${str("version")}${d.revisionFeedback ? ` with feedback: “${truncate(str("revisionFeedback"), 100)}”` : ""}`,
+      };
     case "ap.agent.task.assigned.v1":
-      return { who: "agent", text: `${label(str("agent"))} started in a sandbox (${str("model")}, budget $${str("maxBudgetUsd")})` };
+      return {
+        who: "agent",
+        text: `${label(str("agent"))} started in a sandbox (${str("model")}, budget $${str("maxBudgetUsd")})`,
+      };
     case "ap.agent.task.completed.v1":
-      return { who: "agent", text: `Agent task ${str("conclusion")} after ${str("turns")} turns, $${num(d.costUsd)}` };
-    case "ap.agent.proposal.created.v1":
-      {
+      return {
+        who: "agent",
+        text: `Agent task ${str("conclusion")} after ${str("turns")} turns, $${num(d.costUsd)}`,
+      };
+    case "ap.agent.proposal.created.v1": {
       const kind = str("kind").replace(/-/g, " ");
-      return { who: "agent", text: `Agent proposed ${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}. Proposals are never applied directly` };
+      return {
+        who: "agent",
+        text: `Agent proposed ${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}. Proposals are never applied directly`,
+      };
     }
     case "ap.policy.decision.recorded.v1": {
       const reasons = (d.reasons as string[] | undefined) ?? [];
-      return { who: "pipeline", text: `Policy ${str("query")}: ${str("result")}${reasons.length ? ` (${truncate(reasons.join("; "), 140)})` : ""}` };
+      return {
+        who: "pipeline",
+        text: `Policy ${str("query")}: ${str("result")}${reasons.length ? ` (${truncate(reasons.join("; "), 140)})` : ""}`,
+      };
     }
     case "ap.work.plan.proposed.v1":
-      return { who: "pipeline", text: `Plan v${str("version")} validated and sent to the sponsor for approval` };
+      return {
+        who: "pipeline",
+        text: `Plan v${str("version")} validated and sent to the sponsor for approval`,
+      };
     case "ap.work.plan.revision.requested.v1":
-      return { who: "human", text: `${str("requestedBy")} asked for changes to plan v${str("version")}` };
+      return {
+        who: "human",
+        text: `${str("requestedBy")} asked for changes to plan v${str("version")}`,
+      };
     case "ap.command.received.v1":
-      return { who: "human", text: `${str("issuer")} sent /ap ${str("command")}${d.args ? " " + str("args") : ""}` };
+      return {
+        who: "human",
+        text: `${str("issuer")} sent /ap ${str("command")}${d.args ? " " + str("args") : ""}`,
+      };
     case "ap.command.rejected.v1":
-      return { who: "pipeline", text: `/ap ${str("command")} rejected: ${str("reason")}` };
+      return {
+        who: "pipeline",
+        text: `/ap ${str("command")} rejected: ${str("reason")}`,
+      };
     case "ap.command.accepted.v1":
       return null;
     case "ap.work.plan.approved.v1":
-      return { who: "human", text: `${str("approver")} approved plan v${str("version")}. Approval is bound to its content hash` };
+      return {
+        who: "human",
+        text: `${str("approver")} approved plan v${str("version")}. Approval is bound to its content hash`,
+      };
     case "ap.devsession.requested.v1":
-      return { who: "pipeline", text: `Coding session requested for ${str("repo")}, limited to ${((d.pathGlobs as string[]) ?? []).length} path patterns` };
+      return {
+        who: "pipeline",
+        text: `Coding session requested for ${str("repo")}, limited to ${((d.pathGlobs as string[]) ?? []).length} path patterns`,
+      };
     case "ap.changeset.created.v1":
-      return { who: "pipeline", text: `Grouped the changes into one changeset; merge order ${((d.mergeOrder as string[]) ?? []).join(" → ")}` };
+      return {
+        who: "pipeline",
+        text: `Grouped the changes into one changeset; merge order ${((d.mergeOrder as string[]) ?? []).join(" → ")}`,
+      };
     case "ap.work.blocked.v1":
       return { who: "pipeline", text: `Blocked: ${str("reason")}` };
     case "ap.agent.escalated.v1":
-      return { who: "agent", text: `Escalated to the sponsor: ${str("reason")}` };
+      return {
+        who: "agent",
+        text: `Escalated to the sponsor: ${str("reason")}`,
+      };
     case "ap.work.cancelled.v1":
       return { who: "pipeline", text: `Cancelled: ${str("reason")}` };
     case "ap.devsession.started.v1":
-      return { who: "pipeline", text: `Coding session started for ${str("repo")} on branch ${str("branch")}${d.pinSha ? `, building against ${str("pinSha").slice(0, 7)}` : ""}` };
+      return {
+        who: "pipeline",
+        text: `Coding session started for ${str("repo")} on branch ${str("branch")}${d.pinSha ? `, building against ${str("pinSha").slice(0, 7)}` : ""}`,
+      };
     case "ap.devsession.commit.pushed.v1": {
       const kind = str("kind");
-      const what = kind === "tests" ? "Test Author's tests" : kind === "implementation" ? "the implementation" : kind === "repin" ? "a dependency re-pin" : `fix #${str("iteration")}`;
-      return { who: kind === "repin" ? "pipeline" : "agent", text: `Committed ${what} to ${str("repo")} (${str("sha").slice(0, 7)}, ${((d.files as string[]) ?? []).length} files) after scope checks` };
+      const what =
+        kind === "tests"
+          ? "Test Author's tests"
+          : kind === "implementation"
+            ? "the implementation"
+            : kind === "repin"
+              ? "a dependency re-pin"
+              : `fix #${str("iteration")}`;
+      return {
+        who: kind === "repin" ? "pipeline" : "agent",
+        text: `Committed ${what} to ${str("repo")} (${str("sha").slice(0, 7)}, ${((d.files as string[]) ?? []).length} files) after scope checks`,
+      };
     }
     case "ap.devsession.inner_loop.completed.v1":
-      return { who: "agent", text: `Ran ${((d.commands as string[]) ?? []).length} verification commands in the sandbox: ${d.allPassing ? "all passing" : "not all passing"}` };
+      return {
+        who: "agent",
+        text: `Ran ${((d.commands as string[]) ?? []).length} verification commands in the sandbox: ${d.allPassing ? "all passing" : "not all passing"}`,
+      };
     case "ap.devsession.change.opened.v1":
-      return { who: "pipeline", text: `Opened draft PR ${str("repo")}#${str("changeNumber")}` };
+      return {
+        who: "pipeline",
+        text: `Opened draft PR ${str("repo")}#${str("changeNumber")}`,
+      };
     case "ap.pipeline.job.completed.v1":
-      return { who: "pipeline", text: `CI check “${str("check")}” ${str("conclusion")} on ${str("repo")}#${str("changeNumber")}` };
+      return {
+        who: "pipeline",
+        text: `CI check “${str("check")}” ${str("conclusion")} on ${str("repo")}#${str("changeNumber")}`,
+      };
     case "ap.pipeline.run.completed.v1":
-      return { who: "pipeline", text: `CI ${str("conclusion") === "success" ? "passed" : "failed"} for ${str("repo")}#${str("changeNumber")} at ${str("headSha").slice(0, 7)}` };
+      return {
+        who: "pipeline",
+        text: `CI ${str("conclusion") === "success" ? "passed" : "failed"} for ${str("repo")}#${str("changeNumber")} at ${str("headSha").slice(0, 7)}`,
+      };
     case "ap.diagnosis.completed.v1":
-      return { who: "pipeline", text: `Diagnosed the failure (${str("class")}): ${truncate(str("summary"), 140)}` };
+      return {
+        who: "pipeline",
+        text: `Diagnosed the failure (${str("class")}): ${truncate(str("summary"), 140)}`,
+      };
     case "ap.devsession.feedback.received.v1":
-      return { who: "pipeline", text: `Routed ${str("source")} feedback to the ${str("component")} coding session` };
+      return {
+        who: "pipeline",
+        text: `Routed ${str("source")} feedback to the ${str("component")} coding session`,
+      };
     case "ap.devsession.iteration.started.v1":
-      return { who: "agent", text: `Coding agent started fix #${str("iteration")} for ${str("component")}` };
+      return {
+        who: "agent",
+        text: `Coding agent started fix #${str("iteration")} for ${str("component")}`,
+      };
     case "ap.devsession.ready_for_review.v1":
-      return { who: "pipeline", text: `${str("repo")}#${str("changeNumber")} is green and ready for human review` };
+      return {
+        who: "pipeline",
+        text: `${str("repo")}#${str("changeNumber")} is green and ready for human review`,
+      };
     case "ap.changeset.ready.v1":
-      return { who: "pipeline", text: "Every change in the changeset is green; waiting for the sponsor to review and merge" };
+      return {
+        who: "pipeline",
+        text: "Every change in the changeset is green; waiting for the sponsor to review and merge",
+      };
     case "ap.change.review.submitted.v1":
-      return { who: "human", text: `${str("reviewer")} reviewed ${str("repo")}#${str("changeNumber")}: ${str("state").replace("_", " ")}` };
+      return {
+        who: "human",
+        text: `${str("reviewer")} reviewed ${str("repo")}#${str("changeNumber")}: ${str("state").replace("_", " ")}`,
+      };
     case "ap.change.merged.v1":
-      return { who: "human", text: `${str("mergedBy") || "The sponsor"} merged ${str("repo")}#${str("changeNumber")}` };
+      return {
+        who: "human",
+        text: `${str("mergedBy") || "The sponsor"} merged ${str("repo")}#${str("changeNumber")}`,
+      };
     case "ap.changeset.merged.v1":
-      return { who: "pipeline", text: "All changes merged; watching the deployment" };
+      return {
+        who: "pipeline",
+        text: "All changes merged; watching the deployment",
+      };
     case "ap.deployment.completed.v1":
-      return { who: "pipeline", text: `Deployment to ${str("environment")} ${str("conclusion")}` };
+      return {
+        who: "pipeline",
+        text: `Deployment to ${str("environment")} ${str("conclusion")}`,
+      };
     case "ap.work.completed.v1":
-      return { who: "pipeline", text: `Work item complete: ${str("outcome").replace(/-/g, " ")}` };
+      return {
+        who: "pipeline",
+        text: `Work item complete: ${str("outcome").replace(/-/g, " ")}`,
+      };
     case "ap.devsession.blocked.v1":
-      return { who: "pipeline", text: `${str("component")} session blocked (${str("reason")}); escalated to the sponsor` };
+      return {
+        who: "pipeline",
+        text: `${str("component")} session blocked (${str("reason")}); escalated to the sponsor`,
+      };
     default:
-      return { who: "pipeline", text: e.type.replace(/^ap\./, "").replace(/\.v\d+$/, "") };
+      return {
+        who: "pipeline",
+        text: e.type.replace(/^ap\./, "").replace(/\.v\d+$/, ""),
+      };
   }
 }
 
